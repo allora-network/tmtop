@@ -36,7 +36,7 @@ jobs:
         run: |
           ruby -ryaml -rjson <<'RUBY'
           def check(source, version)
-            if version.is_a?(String) && (match = /\A6\.(0|[1-9]\d*)\.(0|[1-9]\d*)\z/.match(version))
+            if version.is_a?(String) && (match = /\A6\.(0|[1-9]\d{0,14})\.(0|[1-9]\d{0,14})\z/.match(version))
               minor, patch = match.captures.map(&:to_i)
               return if minor > 4 || (minor == 4 && patch >= 6)
             end
