@@ -43,6 +43,20 @@ jobs:
             abort "Vite in #{source}: invalid version #{version.inspect[0, 80]}"
           end
 
+          def mapping(value, where)
+            abort "Vite in lockfile: expected #{where} mapping" unless value.is_a?(Hash)
+            value
+          end
+
+          def each_dependency(record, where)
+            mapping(record, where)
+            %w[dependencies devDependencies optionalDependencies].each do |group|
+              mapping(record.fetch(group, {}), "#{where} #{group}").each do |name, entry|
+                yield "#{where} #{group} #{name[0, 40]}", name, entry
+              end
+            end
+          end
+
           begin
             source = 'lockfile'
             text = File.binread('pnpm-lock.yaml')
@@ -83,63 +97,58 @@ jobs:
             end
 
             lockfile = YAML.safe_load(text)
-            packages = lockfile.fetch('packages')
-            abort 'Vite in lockfile: expected packages mapping' unless packages.is_a?(Hash)
-            entries = packages.keys.grep(/\Avite@/)
-            abort 'Vite in lockfile: no entry' if entries.empty?
-            entries.each do |key|
+            packages = mapping(lockfile.fetch('packages'), 'packages')
+            peers = {}
+            collect_peers = lambda do |where, value|
+              value.scan(/\((vite@[^()]*)/) { |peer,| peers[peer] ||= where }
+            end
+            entries = []
+            packages.each do |key, record|
+              where = "package #{key[0, 80]}"
+              mapping(record, where)
+              collect_peers.call(where, key)
+              vite = key.start_with?('vite@')
+              if record.key?('name')
+                name = record['name']
+                abort "Vite in lockfile: conflicting name for #{key}" unless name.is_a?(String) && (name == 'vite') == vite
+              end
+              next unless vite
+              entries << key
               version = key.delete_prefix('vite@')
               check(source, version)
-              record = packages[key]
               abort "Vite in lockfile: conflicting version for #{key}" unless record.fetch('version', version) == version
-              abort "Vite in lockfile: conflicting name for #{key}" unless record.fetch('name', 'vite') == 'vite'
               resolution = record['resolution']
               unless resolution.is_a?(Hash) && resolution.keys == ['integrity'] && resolution['integrity'] =~ /\Asha512-\S+\z/
                 abort "Vite in lockfile: invalid resolution for #{key}"
               end
             end
+            abort 'Vite in lockfile: no entry' if entries.empty?
 
-            importers = lockfile['importers']
-            snapshots = lockfile['snapshots']
-            abort 'Vite in lockfile: expected importers mapping' unless importers.is_a?(Hash)
-            abort 'Vite in lockfile: expected snapshots mapping' unless snapshots.is_a?(Hash)
+            importers = mapping(lockfile['importers'], 'importers')
+            snapshots = mapping(lockfile['snapshots'], 'snapshots')
 
             root_versions = []
             snapshot_refs = {}
             snapshot_bases = {}
-            peers = {}
-            collect_peers = lambda do |where, value|
-              value.scan(/\((vite@[^()]*)/) { |peer,| peers[peer] ||= where }
-            end
             collect = lambda do |where, name, value|
-              where = "#{where} #{name[0, 40]}"
-              if name == 'vite'
-                abort "Vite in lockfile: #{where} invalid version #{value.inspect[0, 80]}" unless value.is_a?(String)
-                value = "vite@#{value}"
-              end
-              next unless value.is_a?(String)
+              abort "Vite in lockfile: #{where} invalid version #{value.inspect[0, 80]}" unless value.is_a?(String)
+              value = "vite@#{value}" if name == 'vite'
               snapshot_refs[value] ||= where if value.start_with?('vite@')
               collect_peers.call(where, value)
             end
 
             importers.each do |path, importer|
-              %w[dependencies devDependencies optionalDependencies].each do |group|
-                importer.fetch(group, {}).each do |name, entry|
-                  version = entry.is_a?(Hash) ? entry['version'] : nil
-                  collect.call("importer #{path[0, 60]} #{group}", name, version)
-                  root_versions << version.partition('(').first if path == '.' && name == 'vite'
-                end
+              each_dependency(importer, "importer #{path[0, 60]}") do |where, name, entry|
+                version = mapping(entry, where)['version']
+                collect.call(where, name, version)
+                root_versions << version.partition('(').first if path == '.' && name == 'vite'
               end
             end
             snapshots.each do |key, snapshot|
               where = "snapshot #{key[0, 60]}"
               snapshot_bases[key.partition('(').first] ||= where if key.start_with?('vite@')
               collect_peers.call(where, key)
-              %w[dependencies optionalDependencies].each do |group|
-                snapshot.fetch(group, {}).each do |name, value|
-                  collect.call("#{where} #{group}", name, value)
-                end
-              end
+              each_dependency(snapshot, where, &collect)
             end
 
             abort 'Vite in lockfile: importer . missing direct vite entry' if root_versions.empty?
