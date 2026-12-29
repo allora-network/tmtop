@@ -46,6 +46,7 @@ jobs:
           begin
             source = 'lockfile'
             text = File.read('pnpm-lock.yaml')
+            abort 'Vite in lockfile: expected printable ASCII' if text.b.match?(/[^\x20-\x7E\r\n]|\r(?!\n)/)
             stream = YAML.parse_stream(text)
             abort 'Vite in lockfile: expected one document' unless stream.children.size == 1
             abort 'Vite in lockfile: unexpected tag or alias' if stream.any? { |node| node.tag || node.alias? }
