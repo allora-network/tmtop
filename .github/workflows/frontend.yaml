@@ -49,10 +49,15 @@ jobs:
             stream = YAML.parse_stream(text)
             abort 'Vite in lockfile: expected one document' unless stream.children.size == 1
             abort 'Vite in lockfile: unexpected tag or alias' if stream.any? { |node| node.tag || node.alias? }
+            numeric_key = /\A[+-]?(?:
+              0b[01_]+ | 0o[0-7_]+ | 0x[0-9a-f_]+ |
+              (?:\d[\d_]*(?:\.[\d_]*)? | \.\d[\d_]*)(?:e[+-]?\d[\d_]*)?
+            )\z/ix
             stream.each do |node|
               next unless node.mapping?
               keys = node.children.each_slice(2).map do |key, _|
                 abort 'Vite in lockfile: expected string key' unless key.scalar? && key.to_ruby == key.value
+                abort 'Vite in lockfile: unquoted numeric key' if !key.quoted && numeric_key.match?(key.value)
                 key.value
               end
               abort 'Vite in lockfile: ambiguous keys' if keys.include?('<<') || keys.uniq != keys
@@ -75,7 +80,9 @@ jobs:
             end
 
             source = 'install'
-            check(source, JSON.parse(File.read('node_modules/vite/package.json')).fetch('version'))
+            manifest = JSON.parse(File.read('node_modules/vite/package.json'))
+            abort 'Vite in install: expected package name vite' unless manifest['name'] == 'vite'
+            check(source, manifest.fetch('version'))
           rescue StandardError
             abort "Vite in #{source}: missing or invalid data"
           end
