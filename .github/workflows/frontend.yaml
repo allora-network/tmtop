@@ -34,8 +34,42 @@ jobs:
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - name: Check Vite version
         run: |
-          if ! printf '6.4.6\n%s\n' "$(node -p "require('vite/package.json').version")" | sort -V -C; then
-            echo 'Vite 6.4.6 or newer is required.' >&2
-            exit 1
-          fi
+          node <<'NODE'
+          function fail(source, version) {
+            console.error(`Vite in ${source}: ${version || '(missing)'}; expected stable 6.x >= 6.4.6`);
+            process.exit(1);
+          }
+
+          function check(source, version) {
+            if (typeof version !== 'string' || !/^6\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version)) fail(source, version);
+            const [, minor, patch] = version.split('.').map(Number);
+            if (minor < 4 || (minor === 4 && patch < 6)) fail(source, version);
+          }
+
+          let lockfile;
+          try {
+            lockfile = require('node:fs').readFileSync('pnpm-lock.yaml', 'utf8');
+          } catch {
+            fail('lockfile');
+          }
+          let inPackages = false, found = false;
+          for (const line of lockfile.split(/\r?\n/)) {
+            if (/^[^\s#]/.test(line)) inPackages = /^packages:\s*(#.*)?$/.test(line);
+            if (!inPackages) continue;
+            const entry = /^  (['"]?)vite@(.*?)\1:(?:\s|$)/.exec(line);
+            if (entry) {
+              check('lockfile', entry[2]);
+              found = true;
+            }
+          }
+          if (!found) fail('lockfile');
+
+          let installed;
+          try {
+            installed = require('vite/package.json').version;
+          } catch {
+            fail('install');
+          }
+          check('install', installed);
+          NODE
       - run: pnpm build
