@@ -49,15 +49,12 @@ jobs:
             stream = YAML.parse_stream(text)
             abort 'Vite in lockfile: expected one document' unless stream.children.size == 1
             abort 'Vite in lockfile: unexpected tag or alias' if stream.any? { |node| node.tag || node.alias? }
-            number_or_boolean_key = /\A[yn]\z | \A[+-]?(?:
-              0b[01_]+ | 0o[0-7_]+ | 0x[0-9a-f_]+ |
-              (?:\d[\d_]*(?:\.[\d_]*)? | \._*\d[\d_]*)(?:e[+-]?\d[\d_]*)?
-            )\z/ix
+            unquoted_key = /\A(?:\.\z|(?![ynYN]\z)[a-zA-Z]|\d.*[a-zA-Z&&[^a-fA-FotxzOTXZ]])/
             stream.each do |node|
               next unless node.mapping?
               keys = node.children.each_slice(2).map do |key, _|
                 abort 'Vite in lockfile: expected string key' unless key.scalar? && key.to_ruby == key.value
-                abort 'Vite in lockfile: unquoted number or boolean key' if !key.quoted && number_or_boolean_key.match?(key.value)
+                abort 'Vite in lockfile: unsupported unquoted key' unless key.quoted || unquoted_key.match?(key.value)
                 key.value
               end
               abort 'Vite in lockfile: ambiguous keys' if keys.include?('<<') || keys.uniq != keys
