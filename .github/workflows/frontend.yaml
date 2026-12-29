@@ -43,14 +43,17 @@ jobs:
             abort "Vite in #{source}: invalid version #{version.inspect[0, 80]}"
           end
 
-          def mapping(value, where)
+          def mapping(value, where, allowed = nil)
             abort "Vite in lockfile: expected #{where} mapping" unless value.is_a?(Hash)
+            if allowed && (field = (value.keys - allowed).first)
+              abort "Vite in lockfile: #{where} unexpected field #{field[0, 80]}"
+            end
             value
           end
 
-          def each_dependency(record, where)
-            mapping(record, where)
-            %w[dependencies devDependencies optionalDependencies].each do |group|
+          def each_dependency(record, where, groups, metadata = [])
+            mapping(record, where, groups + metadata)
+            groups.each do |group|
               mapping(record.fetch(group, {}), "#{where} #{group}").each do |name, entry|
                 yield "#{where} #{group} #{name[0, 40]}", name, entry
               end
@@ -84,19 +87,29 @@ jobs:
               abort "Vite in lockfile: unexpected line layout at line #{number}"
             end
 
-            stream = YAML.parse_stream(text)
+            number = /(?:0|[1-9]\d{0,14})/
+            triplet = /#{number}\.#{number}\.#{number}/
+            prerelease_id = /#{number}|\d*[A-Za-z-][0-9A-Za-z-]*/
+            prerelease = /#{prerelease_id}(?:\.#{prerelease_id})*/
+            build = /[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*/
+            suffix = /(?:-#{prerelease})?(?:\+#{build})?/
+            plain_version = /\A#{triplet}#{suffix}\z/
+            numeric = /\A[+-]?(?:\.?\d[\d_.:+e-]*|0x[\da-f_]+|0o[0-7_]+|0b[01_]+)\z/i
             unquoted_key = /\A(?:\.\z|(?![ynYN]\z)[a-zA-Z]|\d.*[a-zA-Z&&[^a-fA-FotxzOTXZ]])/
-            stream.each do |node|
+            YAML.parse_stream(text).each do |node|
+              if node.scalar? && !node.quoted && numeric.match?(node.value) && !plain_version.match?(node.value)
+                abort "Vite in lockfile: unquoted number or date #{node.value[0, 80]}"
+              end
               next unless node.mapping?
               keys = node.children.each_slice(2).map do |key, _|
                 abort 'Vite in lockfile: expected string key' unless key.scalar? && key.to_ruby == key.value
-                abort 'Vite in lockfile: unsupported unquoted key' unless key.quoted || unquoted_key.match?(key.value)
+                abort 'Vite in lockfile: unsupported unquoted key' unless key.quoted || unquoted_key.match?(key.value) || plain_version.match?(key.value)
                 key.value
               end
               abort 'Vite in lockfile: ambiguous keys' if keys.include?('<<') || keys.uniq != keys
             end
 
-            lockfile = YAML.safe_load(text)
+            lockfile = mapping(YAML.safe_load(text), 'root', %w[lockfileVersion settings importers packages snapshots])
             packages = mapping(lockfile.fetch('packages'), 'packages')
             peers = {}
             collect_peers = lambda do |where, value|
@@ -105,7 +118,8 @@ jobs:
             entries = []
             packages.each do |key, record|
               where = "package #{key[0, 80]}"
-              mapping(record, where)
+              mapping(record, where, %w[resolution engines cpu os libc hasBin deprecated peerDependencies
+                                        peerDependenciesMeta bundledDependencies name version])
               collect_peers.call(where, key)
               vite = key.start_with?('vite@')
               if record.key?('name')
@@ -141,21 +155,16 @@ jobs:
 
             name_part = /[\w~-][\w.~-]*/
             package_name = %r{(?![-_])(?:@#{name_part}/)?#{name_part}}
-            number = /(?:0|[1-9]\d{0,14})/
-            triplet = /#{number}\.#{number}\.#{number}/
             part = /#{number}|[xX*](?!\.\d)/
-            prerelease_id = /#{number}|\d*[A-Za-z-][0-9A-Za-z-]*/
-            prerelease = /#{prerelease_id}(?:\.#{prerelease_id})*/
-            build = /[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*/
-            suffix = /(?:-#{prerelease})?(?:\+#{build})?/
             version_part = /#{part}(?:\.#{part}(?:\.#{part}#{suffix})?)?/
             comparator = /(?:(?:[~^=]|[<>]=?)[ ]*)?#{version_part}/
             clause = /#{version_part}[ ]+-[ ]+#{version_part}|#{comparator}(?:[ ]+#{comparator})*/
             version_range = /#{clause}(?:[ ]*\|\|[ ]*#{clause})*/
             range_or_tag = /#{version_range}|(?!v+[\dxX])[a-zA-Z][\w-]*/
+            groups = %w[dependencies optionalDependencies]
             importers.each do |path, importer|
-              each_dependency(importer, "importer #{path[0, 60]}") do |where, name, entry|
-                version = mapping(entry, where)['version']
+              each_dependency(importer, "importer #{path[0, 60]}", groups + %w[devDependencies]) do |where, name, entry|
+                version = mapping(entry, where, %w[specifier version])['version']
                 collect.call(where, name, version)
                 specifier = entry['specifier']
                 abort "Vite in lockfile: #{where} expected string specifier" unless specifier.is_a?(String)
@@ -197,7 +206,7 @@ jobs:
               where = "snapshot #{key[0, 60]}"
               snapshot_bases[key.partition('(').first] ||= where if key.start_with?('vite@')
               collect_peers.call(where, key)
-              each_dependency(snapshot, where, &collect)
+              each_dependency(snapshot, where, groups, %w[transitivePeerDependencies optional], &collect)
             end
 
             abort 'Vite in lockfile: importer . missing direct vite entry' if root_versions.empty?
