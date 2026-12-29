@@ -94,7 +94,7 @@ jobs:
             build = /[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*/
             suffix = /(?:-#{prerelease})?(?:\+#{build})?/
             plain_version = /\A#{triplet}#{suffix}\z/
-            numeric = /\A[+-]?(?:\.?\d[\d_.:+e-]*|0x[\da-f_]+|0o[0-7_]+|0b[01_]+)\z/i
+            numeric = /\A[+-]?(?:(?:\d|\.[\d_])[\d_.:+e-]*|0x[\da-f_]+|0o[0-7_]+|0b[01_]+)\z/i
             unquoted_key = /\A(?:\.\z|(?![ynYN]\z)[a-zA-Z]|\d.*[a-zA-Z&&[^a-fA-FotxzOTXZ]])/
             YAML.parse_stream(text).each do |node|
               if node.scalar? && !node.quoted && numeric.match?(node.value) && !plain_version.match?(node.value)
