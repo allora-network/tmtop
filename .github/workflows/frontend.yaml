@@ -66,7 +66,7 @@ jobs:
             end
             pair = /(?:#{quoted}|[a-zA-Z][\w-]*+): #{item}/
             layout = /
-              \A(?=[ -~]*+\z)(?:[ ]{2})*+
+              \A(?=[ -~&&[^"]]*+\z)(?:[ ]{2})*+
               (?:
                 -[ ]#{scalar}
                 |
@@ -141,7 +141,7 @@ jobs:
 
             name_part = /[\w~-][\w.~-]*/
             package_name = %r{(?![-_])(?:@#{name_part}/)?#{name_part}}
-            number = /(?:0|[1-9]\d*)/
+            number = /(?:0|[1-9]\d{0,14})/
             triplet = /#{number}\.#{number}\.#{number}/
             part = /#{number}|[xX*](?!\.\d)/
             prerelease_id = /#{number}|\d*[A-Za-z-][0-9A-Za-z-]*/
@@ -159,9 +159,12 @@ jobs:
                 collect.call(where, name, version)
                 specifier = entry['specifier']
                 abort "Vite in lockfile: #{where} expected string specifier" unless specifier.is_a?(String)
+                abort "Vite in lockfile: #{where} specifier exceeds 200 characters" if specifier.length > 200
                 case specifier
-                when /\.(?:tgz|tar(?:\.gz)?)\z/i
+                when /\.(?:tgz|tar(?:\.gz)?)(?:@|\z)/i
                   abort "Vite in lockfile: #{where} tarball specifier #{specifier.inspect[0, 80]}"
+                when /\A(?:npm|workspace):(?:node_modules|favicon\.ico)(?:@|\z)/i
+                  abort "Vite in lockfile: #{where} reserved alias name #{specifier.inspect[0, 80]}"
                 when /\Anpm:(#{package_name})(?:@(#{range_or_tag}))?\z/
                   target, range = $1, $2
                 when /\Aworkspace:(?:(#{package_name})@)?(#{version_range}|[~^])\z/
