@@ -139,10 +139,18 @@ jobs:
               collect_peers.call(where, value)
             end
 
-            package_name = %r{(?:@[\w.~-]+/)?[\w.~-]+}
-            plain_range = %r{[^:/@#\s][^:/@#\r\n]*}
+            name_part = /[\w~-][\w.~-]*/
+            package_name = %r{(?:@#{name_part}/)?#{name_part}}
             number = /(?:0|[1-9]\d*)/
             triplet = /#{number}\.#{number}\.#{number}/
+            part = /#{number}|[xX*]/
+            identifiers = /[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*/
+            suffix = /(?:-#{identifiers})?(?:\+#{identifiers})?/
+            version_part = /#{part}(?:\.#{part}(?:\.#{part}#{suffix})?)?/
+            comparator = /(?:(?:[~^=]|[<>]=?)[ ]*)?#{version_part}/
+            clause = /#{version_part}[ ]+-[ ]+#{version_part}|#{comparator}(?:[ ]+#{comparator})*/
+            version_range = /#{clause}(?:[ ]*\|\|[ ]*#{clause})*/
+            range_or_tag = /#{version_range}|[a-zA-Z][\w-]*/
             importers.each do |path, importer|
               each_dependency(importer, "importer #{path[0, 60]}") do |where, name, entry|
                 version = mapping(entry, where)['version']
@@ -150,11 +158,13 @@ jobs:
                 specifier = entry['specifier']
                 abort "Vite in lockfile: #{where} expected string specifier" unless specifier.is_a?(String)
                 case specifier
-                when /\Anpm:(#{package_name})(?:@(#{plain_range}))?\z/
+                when /\.(?:tgz|tar(?:\.gz)?)\z/i
+                  abort "Vite in lockfile: #{where} tarball specifier #{specifier.inspect[0, 80]}"
+                when /\Anpm:(#{package_name})(?:@(#{range_or_tag}))?\z/
                   target, range = $1, $2
-                when /\Aworkspace:(?:(#{package_name})@)?(#{plain_range})\z/
+                when /\Aworkspace:(?:(#{package_name})@)?(#{version_range}|[~^])\z/
                   target, range = $1 || name, $2
-                when /\A#{plain_range}\z/
+                when /\A#{range_or_tag}\z/
                   target, range = name, specifier
                 else
                   abort "Vite in lockfile: #{where} unsupported specifier #{specifier.inspect[0, 80]}"
