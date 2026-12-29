@@ -82,7 +82,8 @@ jobs:
               abort 'Vite in lockfile: ambiguous keys' if keys.include?('<<') || keys.uniq != keys
             end
 
-            packages = YAML.safe_load(text).fetch('packages')
+            lockfile = YAML.safe_load(text)
+            packages = lockfile.fetch('packages')
             abort 'Vite in lockfile: expected packages mapping' unless packages.is_a?(Hash)
             entries = packages.keys.grep(/\Avite@/)
             abort 'Vite in lockfile: no entry' if entries.empty?
@@ -98,10 +99,69 @@ jobs:
               end
             end
 
+            importers = lockfile['importers']
+            snapshots = lockfile['snapshots']
+            abort 'Vite in lockfile: expected importers mapping' unless importers.is_a?(Hash)
+            abort 'Vite in lockfile: expected snapshots mapping' unless snapshots.is_a?(Hash)
+
+            root_versions = []
+            snapshot_refs = {}
+            snapshot_bases = {}
+            peers = {}
+            collect_peers = lambda do |where, value|
+              value.scan(/\((vite@[^()]*)/) { |peer,| peers[peer] ||= where }
+            end
+            collect = lambda do |where, name, value|
+              where = "#{where} #{name[0, 40]}"
+              if name == 'vite'
+                abort "Vite in lockfile: #{where} invalid version #{value.inspect[0, 80]}" unless value.is_a?(String)
+                value = "vite@#{value}"
+              end
+              next unless value.is_a?(String)
+              snapshot_refs[value] ||= where if value.start_with?('vite@')
+              collect_peers.call(where, value)
+            end
+
+            importers.each do |path, importer|
+              %w[dependencies devDependencies optionalDependencies].each do |group|
+                importer.fetch(group, {}).each do |name, entry|
+                  version = entry.is_a?(Hash) ? entry['version'] : nil
+                  collect.call("importer #{path[0, 60]} #{group}", name, version)
+                  root_versions << version.partition('(').first if path == '.' && name == 'vite'
+                end
+              end
+            end
+            snapshots.each do |key, snapshot|
+              where = "snapshot #{key[0, 60]}"
+              snapshot_bases[key.partition('(').first] ||= where if key.start_with?('vite@')
+              collect_peers.call(where, key)
+              %w[dependencies optionalDependencies].each do |group|
+                snapshot.fetch(group, {}).each do |name, value|
+                  collect.call("#{where} #{group}", name, value)
+                end
+              end
+            end
+
+            abort 'Vite in lockfile: importer . missing direct vite entry' if root_versions.empty?
+            snapshot_refs.each do |key, where|
+              abort "Vite in lockfile: #{where} missing snapshot #{key[0, 80]}" unless snapshots.key?(key)
+            end
+            snapshot_bases.merge(peers).each do |key, where|
+              abort "Vite in lockfile: #{where} missing package #{key[0, 80]}" unless packages.key?(key)
+            end
+            (entries - snapshot_bases.keys).each do |key|
+              abort "Vite in lockfile: package #{key[0, 80]} missing snapshot"
+            end
+
             source = 'install'
             manifest = JSON.parse(File.read('node_modules/vite/package.json'))
             abort 'Vite in install: expected package name vite' unless manifest['name'] == 'vite'
             check(source, manifest.fetch('version'))
+            root_versions.each do |version|
+              unless manifest['version'] == version
+                abort "Vite in install: #{manifest['version'][0, 80]} differs from importer . vite #{version[0, 80]}"
+              end
+            end
           rescue StandardError
             abort "Vite in #{source}: missing or invalid data"
           end
