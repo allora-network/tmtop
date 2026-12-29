@@ -34,42 +34,42 @@ jobs:
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - name: Check Vite version
         run: |
-          node <<'NODE'
-          function fail(source, version) {
-            console.error(`Vite in ${source}: ${version || '(missing)'}; expected stable 6.x >= 6.4.6`);
-            process.exit(1);
-          }
+          ruby -ryaml -rjson <<'RUBY'
+          def check(source, version)
+            if version.is_a?(String) && (match = /\A6\.(0|[1-9]\d*)\.(0|[1-9]\d*)\z/.match(version))
+              minor, patch = match.captures.map(&:to_i)
+              return if minor > 4 || (minor == 4 && patch >= 6)
+            end
+            abort "Vite in #{source}: invalid version #{version.inspect[0, 80]}"
+          end
 
-          function check(source, version) {
-            if (typeof version !== 'string' || !/^6\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version)) fail(source, version);
-            const [, minor, patch] = version.split('.').map(Number);
-            if (minor < 4 || (minor === 4 && patch < 6)) fail(source, version);
-          }
+          begin
+            source = 'lockfile'
+            text = File.read('pnpm-lock.yaml')
+            stream = YAML.parse_stream(text)
+            abort 'Vite in lockfile: expected one document' unless stream.children.size == 1
+            stream.each do |node|
+              next unless node.mapping?
+              keys = node.children.each_slice(2).map { |key, _| key.value if key.scalar? }
+              abort 'Vite in lockfile: ambiguous keys' if keys.include?(nil) || keys.include?('<<') || keys.uniq != keys
+            end
 
-          let lockfile;
-          try {
-            lockfile = require('node:fs').readFileSync('pnpm-lock.yaml', 'utf8');
-          } catch {
-            fail('lockfile');
-          }
-          let inPackages = false, found = false;
-          for (const line of lockfile.split(/\r?\n/)) {
-            if (/^[^\s#]/.test(line)) inPackages = /^packages:\s*(#.*)?$/.test(line);
-            if (!inPackages) continue;
-            const entry = /^  (['"]?)vite@(.*?)\1:(?:\s|$)/.exec(line);
-            if (entry) {
-              check('lockfile', entry[2]);
-              found = true;
-            }
-          }
-          if (!found) fail('lockfile');
+            packages = YAML.safe_load(text).fetch('packages')
+            abort 'Vite in lockfile: expected packages mapping' unless packages.is_a?(Hash)
+            entries = packages.keys.grep(/\Avite@/)
+            abort 'Vite in lockfile: no entry' if entries.empty?
+            entries.each do |key|
+              check(source, key.delete_prefix('vite@'))
+              resolution = packages[key]['resolution']
+              unless resolution.is_a?(Hash) && resolution.keys == ['integrity'] && resolution['integrity'] =~ /\Asha512-\S+\z/
+                abort "Vite in lockfile: invalid resolution for #{key}"
+              end
+            end
 
-          let installed;
-          try {
-            installed = require('vite/package.json').version;
-          } catch {
-            fail('install');
-          }
-          check('install', installed);
-          NODE
+            source = 'install'
+            check(source, JSON.parse(File.read('node_modules/vite/package.json')).fetch('version'))
+          rescue StandardError
+            abort "Vite in #{source}: missing or invalid data"
+          end
+          RUBY
       - run: pnpm build
