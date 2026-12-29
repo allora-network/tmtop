@@ -131,7 +131,9 @@ jobs:
             snapshot_refs = {}
             snapshot_bases = {}
             collect = lambda do |where, name, value|
-              abort "Vite in lockfile: #{where} invalid version #{value.inspect[0, 80]}" unless value.is_a?(String)
+              if !value.is_a?(String) || value.start_with?('npm:', 'workspace:', 'catalog:')
+                abort "Vite in lockfile: #{where} invalid version #{value.inspect[0, 80]}"
+              end
               value = "vite@#{value}" if name == 'vite'
               snapshot_refs[value] ||= where if value.start_with?('vite@')
               collect_peers.call(where, value)
@@ -141,6 +143,16 @@ jobs:
               each_dependency(importer, "importer #{path[0, 60]}") do |where, name, entry|
                 version = mapping(entry, where)['version']
                 collect.call(where, name, version)
+                specifier = entry['specifier']
+                abort "Vite in lockfile: #{where} expected string specifier" unless specifier.is_a?(String)
+                abort "Vite in lockfile: #{where} unsupported catalog specifier" if specifier.start_with?('catalog:')
+                if specifier == 'npm:vite' || specifier.start_with?('npm:vite@', 'workspace:vite@')
+                  unless name == 'vite' || version.start_with?('vite@')
+                    abort "Vite in lockfile: #{where} expected Vite resolution"
+                  end
+                elsif name == 'vite' && (specifier.start_with?('npm:') || specifier.match?(/\Aworkspace:.*@/))
+                  abort "Vite in lockfile: #{where} aliases a different package"
+                end
                 root_versions << version.partition('(').first if path == '.' && name == 'vite'
               end
             end
