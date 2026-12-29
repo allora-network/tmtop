@@ -45,11 +45,32 @@ jobs:
 
           begin
             source = 'lockfile'
-            text = File.read('pnpm-lock.yaml')
-            abort 'Vite in lockfile: expected printable ASCII' if text.b.match?(/[^\x20-\x7E\r\n]|\r(?!\n)/)
+            text = File.binread('pnpm-lock.yaml')
+            quoted = /'(?:[^']++|'')*+'/
+            scalar, item = [/./, /[^,\[\]{}]/].map do |char|
+              /#{quoted}|[a-zA-Z0-9^~<=.](?:(?!: | #)#{char})*+(?<![: ])/
+            end
+            pair = /(?:#{quoted}|[a-zA-Z][\w-]*+): #{item}/
+            layout = /
+              \A(?=[ -~]*+\z)(?:[ ]{2})*+
+              (?:
+                -[ ]#{scalar}
+                |
+                (?:#{quoted}|[a-zA-Z0-9.][^ '",#?\\\[\]{}]*(?<!:)):
+                (?:[ ](?:
+                  #{scalar}
+                  | \{(?:#{pair}(?:,[ ]#{pair})*+)?\}
+                  | \[#{item}(?:,[ ]#{item})*+\]
+                ))?
+              )\z
+            /x
+            text.each_line.with_index(1) do |line, number|
+              line.sub!(/\r?\n\z/, '')
+              next if line.empty? || layout.match?(line)
+              abort "Vite in lockfile: unexpected line layout at line #{number}"
+            end
+
             stream = YAML.parse_stream(text)
-            abort 'Vite in lockfile: expected one document' unless stream.children.size == 1
-            abort 'Vite in lockfile: unexpected tag or alias' if stream.any? { |node| node.tag || node.alias? }
             unquoted_key = /\A(?:\.\z|(?![ynYN]\z)[a-zA-Z]|\d.*[a-zA-Z&&[^a-fA-FotxzOTXZ]])/
             stream.each do |node|
               next unless node.mapping?
