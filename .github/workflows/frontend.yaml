@@ -48,10 +48,14 @@ jobs:
             text = File.read('pnpm-lock.yaml')
             stream = YAML.parse_stream(text)
             abort 'Vite in lockfile: expected one document' unless stream.children.size == 1
+            abort 'Vite in lockfile: unexpected tag or alias' if stream.any? { |node| node.tag || node.alias? }
             stream.each do |node|
               next unless node.mapping?
-              keys = node.children.each_slice(2).map { |key, _| key.value if key.scalar? }
-              abort 'Vite in lockfile: ambiguous keys' if keys.include?(nil) || keys.include?('<<') || keys.uniq != keys
+              keys = node.children.each_slice(2).map do |key, _|
+                abort 'Vite in lockfile: expected string key' unless key.scalar? && key.to_ruby == key.value
+                key.value
+              end
+              abort 'Vite in lockfile: ambiguous keys' if keys.include?('<<') || keys.uniq != keys
             end
 
             packages = YAML.safe_load(text).fetch('packages')
@@ -59,8 +63,12 @@ jobs:
             entries = packages.keys.grep(/\Avite@/)
             abort 'Vite in lockfile: no entry' if entries.empty?
             entries.each do |key|
-              check(source, key.delete_prefix('vite@'))
-              resolution = packages[key]['resolution']
+              version = key.delete_prefix('vite@')
+              check(source, version)
+              record = packages[key]
+              abort "Vite in lockfile: conflicting version for #{key}" unless record.fetch('version', version) == version
+              abort "Vite in lockfile: conflicting name for #{key}" unless record.fetch('name', 'vite') == 'vite'
+              resolution = record['resolution']
               unless resolution.is_a?(Hash) && resolution.keys == ['integrity'] && resolution['integrity'] =~ /\Asha512-\S+\z/
                 abort "Vite in lockfile: invalid resolution for #{key}"
               end
