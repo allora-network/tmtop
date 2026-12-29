@@ -139,19 +139,41 @@ jobs:
               collect_peers.call(where, value)
             end
 
+            package_name = %r{(?:@[\w.~-]+/)?[\w.~-]+}
+            plain_range = %r{[^:/@#\s][^:/@#\r\n]*}
+            number = /(?:0|[1-9]\d*)/
+            triplet = /#{number}\.#{number}\.#{number}/
             importers.each do |path, importer|
               each_dependency(importer, "importer #{path[0, 60]}") do |where, name, entry|
                 version = mapping(entry, where)['version']
                 collect.call(where, name, version)
                 specifier = entry['specifier']
                 abort "Vite in lockfile: #{where} expected string specifier" unless specifier.is_a?(String)
-                abort "Vite in lockfile: #{where} unsupported catalog specifier" if specifier.start_with?('catalog:')
-                if specifier == 'npm:vite' || specifier.start_with?('npm:vite@', 'workspace:vite@')
-                  unless name == 'vite' || version.start_with?('vite@')
-                    abort "Vite in lockfile: #{where} expected Vite resolution"
+                case specifier
+                when /\Anpm:(#{package_name})(?:@(#{plain_range}))?\z/
+                  target, range = $1, $2
+                when /\Aworkspace:(?:(#{package_name})@)?(#{plain_range})\z/
+                  target, range = $1 || name, $2
+                when /\A#{plain_range}\z/
+                  target, range = name, specifier
+                else
+                  abort "Vite in lockfile: #{where} unsupported specifier #{specifier.inspect[0, 80]}"
+                end
+                unless (target == 'vite') == (name == 'vite' || version.start_with?('vite@'))
+                  abort "Vite in lockfile: #{where} specifier and resolution disagree on Vite"
+                end
+                if target == 'vite'
+                  requested = /\A([~^]?)(#{triplet})\z/.match(range)
+                  resolved = version.delete_prefix('vite@').partition('(').first
+                  if specifier.start_with?('workspace:') || !requested || !resolved.match?(/\A#{triplet}\z/)
+                    abort "Vite in lockfile: #{where} invalid Vite specifier or resolution"
                   end
-                elsif name == 'vite' && (specifier.start_with?('npm:') || specifier.match?(/\Aworkspace:.*@/))
-                  abort "Vite in lockfile: #{where} aliases a different package"
+                  minimum = requested[2].split('.').map(&:to_i)
+                  actual = resolved.split('.').map(&:to_i)
+                  fixed = { '^' => 1, '~' => 2, '' => 3 }.fetch(requested[1])
+                  unless actual.first(fixed) == minimum.first(fixed) && (actual <=> minimum) >= 0
+                    abort "Vite in lockfile: #{where} #{resolved[0, 80]} does not satisfy #{range[0, 80]}"
+                  end
                 end
                 root_versions << version.partition('(').first if path == '.' && name == 'vite'
               end
