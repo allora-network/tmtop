@@ -152,7 +152,7 @@ jobs:
             comparator = /(?:(?:[~^=]|[<>]=?)[ ]*)?#{version_part}/
             clause = /#{version_part}[ ]+-[ ]+#{version_part}|#{comparator}(?:[ ]+#{comparator})*/
             version_range = /#{clause}(?:[ ]*\|\|[ ]*#{clause})*/
-            range_or_tag = /#{version_range}|[a-zA-Z][\w-]*/
+            range_or_tag = /#{version_range}|(?!v+[\dxX])[a-zA-Z][\w-]*/
             importers.each do |path, importer|
               each_dependency(importer, "importer #{path[0, 60]}") do |where, name, entry|
                 version = mapping(entry, where)['version']
