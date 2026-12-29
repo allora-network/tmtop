@@ -140,12 +140,14 @@ jobs:
             end
 
             name_part = /[\w~-][\w.~-]*/
-            package_name = %r{(?:@#{name_part}/)?#{name_part}}
+            package_name = %r{(?![-_])(?:@#{name_part}/)?#{name_part}}
             number = /(?:0|[1-9]\d*)/
             triplet = /#{number}\.#{number}\.#{number}/
-            part = /#{number}|[xX*]/
-            identifiers = /[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*/
-            suffix = /(?:-#{identifiers})?(?:\+#{identifiers})?/
+            part = /#{number}|[xX*](?!\.\d)/
+            prerelease_id = /#{number}|\d*[A-Za-z-][0-9A-Za-z-]*/
+            prerelease = /#{prerelease_id}(?:\.#{prerelease_id})*/
+            build = /[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*/
+            suffix = /(?:-#{prerelease})?(?:\+#{build})?/
             version_part = /#{part}(?:\.#{part}(?:\.#{part}#{suffix})?)?/
             comparator = /(?:(?:[~^=]|[<>]=?)[ ]*)?#{version_part}/
             clause = /#{version_part}[ ]+-[ ]+#{version_part}|#{comparator}(?:[ ]+#{comparator})*/
