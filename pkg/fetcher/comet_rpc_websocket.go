@@ -1,6 +1,7 @@
 package fetcher
 
 import (
+	"math/rand/v2"
 	"net/url"
 	"strings"
 	"sync"
@@ -16,21 +17,31 @@ import (
 	"github.com/rs/zerolog"
 )
 
+const (
+	wsReconnectBaseDelay = 500 * time.Millisecond
+	wsReconnectMaxDelay  = 30 * time.Second
+	wsJitterFrac         = 0.2
+)
+
 // CometRPCWebsocket maintains a single websocket connection to a
-// CometBFT node, redialing on failure and resubscribing automatically.
+// CometBFT node, redialing on failure with jittered exponential backoff
+// and resubscribing automatically.
 //
-// gorilla/websocket allows one concurrent reader and one concurrent
-// writer, so we use that:
-//   - The reader is the connectionManager goroutine. No mutex needed
-//     on reads — only one reader exists.
-//   - Writers (Subscribe, plus the resubscribe loop in resetConnection)
-//     serialize on muWrite. resetConnection takes muWrite for the
-//     full reconnect so writers from other goroutines block until
-//     the new conn is in place and resubscribed.
+// Startup is non-blocking: the initial dial happens inside the
+// connectionManager goroutine so a slow or unreachable endpoint never
+// stalls caller startup (critical when fanning in across multiple RPCs).
+//
+// Concurrency model:
+//   - muConn guards the conn pointer (swapped in resetConnection, closed in
+//     Close / terminateConnection).
+//   - muWrite serializes WriteJSON calls (gorilla/websocket forbids concurrent
+//     writers on a single Conn).
+//   - Only connectionManager reads from conn.
 type CometRPCWebsocket struct {
 	url    string
 	logger zerolog.Logger
 
+	muConn  sync.Mutex
 	conn    *websocket.Conn
 	muWrite sync.Mutex
 
@@ -48,30 +59,42 @@ type sub struct {
 	mb     *butils.Mailbox[ctypes.TMEventData]
 }
 
-func NewCometRPCWebsocket(rpcURL string, logger zerolog.Logger) *CometRPCWebsocket {
-	cometLogger := logger.With().Str("component", "comet_rpc_websocket").Logger()
-
+func buildWebsocketURL(rpcURL string) (string, error) {
 	u, err := url.Parse(rpcURL)
+	if err != nil {
+		return "", err
+	}
+	switch u.Scheme {
+	case "https":
+		u.Scheme = "wss"
+	case "http":
+		u.Scheme = "ws"
+	}
+	raw := strings.TrimRight(u.String(), "/")
+	if !strings.HasSuffix(raw, "/websocket") {
+		raw += "/websocket"
+	}
+	return raw, nil
+}
+
+func NewCometRPCWebsocket(rpcURL string, logger zerolog.Logger) *CometRPCWebsocket {
+	cometLogger := logger.With().
+		Str("component", "comet_rpc_websocket").
+		Str("rpc_url", rpcURL).
+		Logger()
+
+	wsURL, err := buildWebsocketURL(rpcURL)
 	if err != nil {
 		cometLogger.Fatal().Err(err).Msg("bad url")
 	}
-	if u.Scheme == "https" {
-		u.Scheme = "wss"
-	} else if u.Scheme == "http" {
-		u.Scheme = "ws"
-	}
-
-	url := u.String() + "/websocket"
 
 	ws := &CometRPCWebsocket{
-		url:    url,
+		url:    wsURL,
 		logger: cometLogger,
 		subs:   butils.NewSyncMap[int, sub](),
 		chStop: make(chan struct{}),
 		wgDone: &sync.WaitGroup{},
 	}
-
-	ws.resetConnection()
 
 	ws.wgDone.Add(1)
 	go ws.connectionManager()
@@ -79,9 +102,23 @@ func NewCometRPCWebsocket(rpcURL string, logger zerolog.Logger) *CometRPCWebsock
 	return ws
 }
 
+// URL returns the normalized websocket URL this client connects to.
+func (ws *CometRPCWebsocket) URL() string {
+	return ws.url
+}
+
 func (ws *CometRPCWebsocket) Close() {
 	ws.closeOnce.Do(func() {
 		close(ws.chStop)
+		// Close any active socket immediately so a blocked ReadJSON unblocks
+		// without waiting for a network timeout.
+		ws.muConn.Lock()
+		conn := ws.conn
+		ws.conn = nil
+		ws.muConn.Unlock()
+		if conn != nil {
+			_ = conn.Close()
+		}
 	})
 	ws.wgDone.Wait()
 }
@@ -90,43 +127,82 @@ func (ws *CometRPCWebsocket) connectionManager() {
 	defer ws.wgDone.Done()
 	defer ws.terminateConnection()
 
+	attempt := 0
 	for {
-		ws.readConnection()
+		if !ws.resetConnection(&attempt) {
+			return
+		}
 
+		stop, gotMessage := ws.readConnection()
+		if stop {
+			return
+		}
+		if gotMessage {
+			attempt = 0
+		}
+
+		delay := wsReconnectDelay(attempt)
+		attempt++
+		ws.logger.Info().Dur("delay", delay).Int("attempt", attempt).Msg("websocket connection lost, reconnecting")
 		select {
 		case <-ws.chStop:
 			return
-		default:
+		case <-time.After(delay):
 		}
-
-		ws.resetConnection()
 	}
 }
 
-// readConnection is the single reader. No mutex on reads — gorilla
-// supports concurrent read+write, and only this goroutine reads.
-//
-// Returns when chStop closes or when ReadJSON fails (so
-// connectionManager can reset the connection).
-func (ws *CometRPCWebsocket) readConnection() {
+func wsReconnectDelay(attempt int) time.Duration {
+	if attempt < 0 {
+		attempt = 0
+	}
+	if attempt > 30 {
+		attempt = 30
+	}
+	d := float64(wsReconnectBaseDelay) * float64(int64(1)<<uint(attempt))
+	if d > float64(wsReconnectMaxDelay) {
+		d = float64(wsReconnectMaxDelay)
+	}
+	jitter := d * wsJitterFrac * (2*rand.Float64() - 1)
+	return time.Duration(d + jitter)
+}
+
+// readConnection is the single reader. Returns stop=true if shutdown was
+// requested, and gotMessage=true if at least one valid frame was read.
+func (ws *CometRPCWebsocket) readConnection() (stop bool, gotMessage bool) {
 	defer func() {
 		if perr := recover(); perr != nil {
-			ws.logger.Error().Msgf("recovered from panic: %v", perr)
+			ws.logger.Error().Interface("panic", perr).Msg("recovered from panic in websocket reader")
+			stop = false
 		}
 	}()
+
+	ws.muConn.Lock()
+	conn := ws.conn
+	ws.muConn.Unlock()
+	if conn == nil {
+		return false, false
+	}
 
 	for {
 		select {
 		case <-ws.chStop:
-			return
+			return true, gotMessage
 		default:
 		}
 
 		var resp jsonrpctypes.RPCResponse
-		if err := ws.conn.ReadJSON(&resp); err != nil {
+		if err := conn.ReadJSON(&resp); err != nil {
+			select {
+			case <-ws.chStop:
+				return true, gotMessage
+			default:
+			}
 			ws.logger.Error().Err(err).Msg("websocket read failed; will reconnect")
-			return
+			return false, gotMessage
 		}
+		gotMessage = true
+
 		if resp.Error != nil {
 			ws.logger.Error().Err(*resp.Error).Msg("rpc received error")
 			continue
@@ -149,111 +225,136 @@ func (ws *CometRPCWebsocket) readConnection() {
 			continue
 		}
 		subID := int(intID)
-		sub, ok := ws.subs.Get(subID)
+		s, ok := ws.subs.Get(subID)
 		if !ok {
 			ws.logger.Error().Msgf("received event for unknown subscription ID %d", subID)
 			continue
 		}
 
-		sub.mb.Deliver(event.Data)
+		s.mb.Deliver(event.Data)
 	}
 }
 
-// resetConnection redials the websocket and replays all live
-// subscriptions. Holds muWrite for the duration so concurrent
-// Subscribe calls block until the new connection is in place.
-//
-// Called only from connectionManager after readConnection returns,
-// so there is never a concurrent reader to worry about.
-func (ws *CometRPCWebsocket) resetConnection() {
-	ws.muWrite.Lock()
-	defer ws.muWrite.Unlock()
-
-	if ws.conn != nil {
-		if err := ws.conn.Close(); err != nil {
-			ws.logger.Error().Err(err).Msg("error closing websocket connection")
+// resetConnection closes any prior conn and dials until connected or chStop closes.
+// Returns true once a live connection is installed and subscriptions replayed.
+func (ws *CometRPCWebsocket) resetConnection(attempt *int) bool {
+	ws.muConn.Lock()
+	oldConn := ws.conn
+	ws.conn = nil
+	ws.muConn.Unlock()
+	if oldConn != nil {
+		if err := oldConn.Close(); err != nil {
+			ws.logger.Debug().Err(err).Msg("error closing prior websocket connection")
 		}
-		ws.conn = nil
 	}
 
 	for {
-		conn, _, err := websocket.DefaultDialer.Dial(ws.url, nil)
+		select {
+		case <-ws.chStop:
+			return false
+		default:
+		}
+
+		dialer := *websocket.DefaultDialer
+		dialer.HandshakeTimeout = 5 * time.Second
+		conn, _, err := dialer.Dial(ws.url, nil)
 		if err != nil {
 			ws.logger.Error().Err(err).Msg("websocket dial failed")
+			delay := wsReconnectDelay(*attempt)
+			*attempt++
 			select {
 			case <-ws.chStop:
-				return
-			case <-time.After(5 * time.Second):
+				return false
+			case <-time.After(delay):
 			}
 			continue
 		}
-		ws.conn = conn
-		break
-	}
 
-	ws.logger.Info().Str("url", ws.conn.RemoteAddr().String()).Msg("connected to comet rpc websocket")
+		// Hold muWrite while publishing conn and replaying subs so a concurrent
+		// Subscribe call either runs before conn is visible (and gets replayed
+		// here) or after replay completes (and sends once).
+		ws.muWrite.Lock()
+		ws.muConn.Lock()
+		select {
+		case <-ws.chStop:
+			ws.muConn.Unlock()
+			ws.muWrite.Unlock()
+			_ = conn.Close()
+			return false
+		default:
+			ws.conn = conn
+		}
+		ws.muConn.Unlock()
 
-	// Resubscribe everything that was live before the disconnect.
-	// We hold muWrite so this is safe.
-	for _, sub := range ws.subs.Iter() {
-		ws.logger.Debug().Msgf("resubscribing to subscription ID %d with events %v", sub.id, sub.events)
-		ws.writeSubscribeLocked(sub)
+		ws.logger.Info().Str("remote", conn.RemoteAddr().String()).Msg("connected to comet rpc websocket")
+
+		// Replay all live subscriptions on the new conn.
+		for _, s := range ws.subs.Iter() {
+			ws.logger.Debug().Msgf("resubscribing to subscription ID %d with events %v", s.id, s.events)
+			ws.writeSubscribeLocked(conn, s)
+		}
+		ws.muWrite.Unlock()
+		return true
 	}
 }
 
-// terminateConnection closes the websocket permanently. Holds
-// muWrite to ensure no in-flight writer is mid-WriteJSON.
 func (ws *CometRPCWebsocket) terminateConnection() {
-	ws.muWrite.Lock()
-	defer ws.muWrite.Unlock()
+	ws.muConn.Lock()
+	conn := ws.conn
+	ws.conn = nil
+	ws.muConn.Unlock()
 
-	if ws.conn != nil {
-		if err := ws.conn.Close(); err != nil {
-			ws.logger.Error().Err(err).Msg("error closing websocket connection, giving up")
+	if conn != nil {
+		if err := conn.Close(); err != nil {
+			ws.logger.Debug().Err(err).Msg("error closing websocket connection, giving up")
 		} else {
 			ws.logger.Info().Msg("websocket connection closed")
 		}
-		ws.conn = nil
 	}
 }
 
 // Subscribe registers an event subscription and sends the SUBSCRIBE
-// message on the websocket. Safe to call from any goroutine.
+// message on the active websocket if connected. Safe to call before
+// the connection is established; resetConnection replays it once connected.
 func (ws *CometRPCWebsocket) Subscribe(mb *butils.Mailbox[ctypes.TMEventData], events ...string) {
-	sub := sub{
+	s := sub{
 		id:     int(ws.subIDNonce.Add(1)),
 		events: events,
 		mb:     mb,
 	}
-	ws.subs.Set(sub.id, sub)
 
 	ws.muWrite.Lock()
 	defer ws.muWrite.Unlock()
-	ws.writeSubscribeLocked(sub)
+
+	ws.subs.Set(s.id, s)
+
+	ws.muConn.Lock()
+	conn := ws.conn
+	ws.muConn.Unlock()
+	if conn == nil {
+		return
+	}
+
+	ws.writeSubscribeLocked(conn, s)
 }
 
-// writeSubscribeLocked sends a SUBSCRIBE frame. Caller MUST hold
-// muWrite — this is enforced by convention; callers are
-// resetConnection (which Locks the full reconnect) and Subscribe.
-func (ws *CometRPCWebsocket) writeSubscribeLocked(sub sub) {
-	if ws.conn == nil {
-		// Mid-reset; the resubscribe loop in resetConnection will
-		// pick this up once the new conn is in place.
+func (ws *CometRPCWebsocket) writeSubscribeLocked(conn *websocket.Conn, s sub) {
+	if conn == nil {
 		return
 	}
 
 	subMsg := map[string]any{
 		"jsonrpc": "2.0",
 		"method":  "subscribe",
-		"id":      sub.id,
+		"id":      s.id,
 		"params": map[string]any{
-			"query": "tm.event='" + strings.Join(sub.events, "' OR tm.event='") + "'",
+			"query": "tm.event='" + strings.Join(s.events, "' OR tm.event='") + "'",
 		},
 	}
 
-	ws.logger.Info().Msg("subscribing to " + strings.Join(sub.events, ","))
+	ws.logger.Info().Msg("subscribing to " + strings.Join(s.events, ","))
 
-	if err := ws.conn.WriteJSON(subMsg); err != nil {
+	if err := conn.WriteJSON(subMsg); err != nil {
 		ws.logger.Error().Err(err).Msg("could not write subscription message")
 	}
 }

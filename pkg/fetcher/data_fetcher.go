@@ -19,7 +19,7 @@ type DataFetcher struct {
 	logger        zerolog.Logger
 	cosmosFetcher cosmosRPCFetcher
 	cometFetcher  *CometRPC
-	cometWS       *CometRPCWebsocket
+	cometWS       *WebsocketPool
 }
 
 type cosmosRPCFetcher interface {
@@ -43,7 +43,7 @@ func NewDataFetcher(config *configPkg.Config, state *types.State, logger zerolog
 		logger:        logger,
 		cosmosFetcher: cosmosFetcher,
 		cometFetcher:  NewCometRPC(config, getCurrentURL, logger),
-		cometWS:       NewCometRPCWebsocket(config.RPCHost, logger),
+		cometWS:       NewWebsocketPool(config.EffectiveRPCHosts(), logger),
 	}
 }
 

@@ -498,20 +498,25 @@ func (a *App) SubscribeCometBFT() {
 	a.DataFetcher.Subscribe(mbEvents, "NewRound")
 	a.DataFetcher.Subscribe(mbEvents, "NewRoundStep")
 
+	deduper := types.NewEventDeduper()
+
 	for {
 		select {
 		case <-a.chStop:
 			return
 		case <-mbEvents.Notify():
-			events := mbEvents.RetrieveAll()
+			events := deduper.Filter(mbEvents.RetrieveAll())
+			if len(events) == 0 {
+				continue
+			}
 			a.State.AddCometBFTEvents(events)
-			a.MetricsBuilder.ObserveEvents(events)
+			if a.MetricsBuilder != nil {
+				a.MetricsBuilder.ObserveEvents(events)
+			}
 
-			if len(events) > 0 {
-				ctx := context.Background()
-				if err := a.ConsensusStore.StoreCometBFTEvents(ctx, events, a.State.GetTMValidators()); err != nil {
-					a.Logger.Error().Err(err).Msg("Failed to persist CometBFT events to database")
-				}
+			ctx := context.Background()
+			if err := a.ConsensusStore.StoreCometBFTEvents(ctx, events, a.State.GetTMValidators()); err != nil {
+				a.Logger.Error().Err(err).Msg("Failed to persist CometBFT events to database")
 			}
 
 			a.DisplayWrapper.SetState(a.State)

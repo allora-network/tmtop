@@ -19,6 +19,10 @@
 # Can also be specified as the first positional argument
 rpc-host = "http://localhost:26657"
 
+# Optional additional RPC endpoints for multi-RPC WebSocket fan-in
+# Can also be passed as extra positional arguments or via --rpc-hosts
+# rpc-hosts = ["http://localhost:26657", "http://localhost:26658"]
+
 # For consumer chains: Provider chain RPC endpoint
 # Leave empty for non-consumer chains
 provider-rpc-host = ""

@@ -1,6 +1,7 @@
 package pkg
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -14,8 +15,10 @@ import (
 	fetchermocks "main/pkg/fetcher/mocks"
 	"main/pkg/types"
 
+	butils "github.com/brynbellomy/go-utils"
 	cnstypes "github.com/cometbft/cometbft/consensus/types"
 	"github.com/cometbft/cometbft/crypto/ed25519"
+	cmtproto "github.com/cometbft/cometbft/proto/tendermint/types"
 	ctypes "github.com/cometbft/cometbft/types"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/mock"
@@ -239,4 +242,75 @@ func TestRefreshConsensusDoesNotRegressBehindWebSocketEvents(t *testing.T) {
 	require.Equal(t, int64(500), h)
 	require.Equal(t, int64(0), r)
 	require.Equal(t, int64(cnstypes.RoundStepPrevote), step)
+}
+
+func TestSubscribeCometBFTDeduplicatesFannedInEvents(t *testing.T) {
+	cfg := &configPkg.Config{
+		RPCHost: "http://rpc-a:26657",
+		RPCHosts: []string{
+			"http://rpc-a:26657",
+			"http://rpc-b:26657",
+		},
+	}
+	app, f, d, store := newTestApp(t, cfg)
+
+	capturedMBCh := make(chan *butils.Mailbox[ctypes.TMEventData], 1)
+	f.EXPECT().Subscribe(mock.Anything, []string{"Vote"}).Once()
+	f.EXPECT().Subscribe(mock.Anything, []string{"NewRound"}).Once()
+	f.EXPECT().Subscribe(mock.Anything, []string{"NewRoundStep"}).Run(func(mb *butils.Mailbox[ctypes.TMEventData], _ ...string) {
+		capturedMBCh <- mb
+	}).Once()
+
+	var storedCount atomic.Int32
+	store.EXPECT().StoreCometBFTEvents(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
+		func(_ context.Context, events []ctypes.TMEventData, _ types.TMValidators) error {
+			storedCount.Add(int32(len(events)))
+			return nil
+		},
+	).Maybe()
+	d.EXPECT().SetState(app.State).Return().Maybe()
+
+	app.spawn(app.SubscribeCometBFT)
+	defer func() {
+		close(app.chStop)
+		app.wgDone.Wait()
+	}()
+
+	var capturedMB *butils.Mailbox[ctypes.TMEventData]
+	select {
+	case capturedMB = <-capturedMBCh:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for Subscribe call")
+	}
+
+	valAddr := ed25519.GenPrivKey().PubKey().Address()
+	vote := ctypes.EventDataVote{
+		Vote: &ctypes.Vote{
+			Type:             cmtproto.PrevoteType,
+			Height:           700,
+			Round:            0,
+			ValidatorAddress: valAddr,
+			BlockID:          ctypes.BlockID{Hash: []byte{0x01, 0x02}},
+		},
+	}
+	step := ctypes.EventDataRoundState{
+		Height: 700,
+		Round:  0,
+		Step:   cnstypes.RoundStepPrevote.String(),
+	}
+
+	// Simulate two RPCs delivering the exact same vote + step events.
+	capturedMB.Deliver(step)
+	capturedMB.Deliver(vote)
+	capturedMB.Deliver(step)
+	capturedMB.Deliver(vote)
+
+	require.Eventually(t, func() bool {
+		h, _, s, _ := app.State.GetConsensusHeight()
+		return h == 700 && s == int64(cnstypes.RoundStepPrevote)
+	}, time.Second, 5*time.Millisecond)
+
+	// Allow any duplicate batch to drain; StoreCometBFTEvents must only see the 2 unique events.
+	time.Sleep(30 * time.Millisecond)
+	require.Equal(t, int32(2), storedCount.Load())
 }

@@ -13,6 +13,7 @@ const (
 
 type InputConfig struct {
 	RPCHost               string
+	RPCHosts              []string
 	ProviderRPCHost       string
 	ConsumerID            string
 	RefreshRate           time.Duration
@@ -114,8 +115,15 @@ func ParseAndValidateConfig(input InputConfig) (*Config, error) {
 		netInfoRefreshRate = DefaultNetInfoRefreshRate
 	}
 
+	rpcHosts := normalizeRPCHosts(input.RPCHost, input.RPCHosts)
+	rpcHost := input.RPCHost
+	if rpcHost == "" && len(rpcHosts) > 0 {
+		rpcHost = rpcHosts[0]
+	}
+
 	config := &Config{
-		RPCHost:               input.RPCHost,
+		RPCHost:               rpcHost,
+		RPCHosts:              rpcHosts,
 		ProviderRPCHost:       input.ProviderRPCHost,
 		ConsumerID:            input.ConsumerID,
 		RefreshRate:           input.RefreshRate,
@@ -151,6 +159,7 @@ func ParseAndValidateConfig(input InputConfig) (*Config, error) {
 
 type Config struct {
 	RPCHost               string
+	RPCHosts              []string
 	ProviderRPCHost       string
 	ConsumerID            string
 	RefreshRate           time.Duration
@@ -195,4 +204,58 @@ func (c Config) GetProviderOrConsumerHost() string {
 
 func (c Config) IsConsumer() bool {
 	return c.ProviderRPCHost != ""
+}
+
+// EffectiveRPCHosts returns all unique configured RPC URLs in priority order,
+// falling back to RPCHost when RPCHosts was not explicitly populated.
+func (c Config) EffectiveRPCHosts() []string {
+	return normalizeRPCHosts(c.RPCHost, c.RPCHosts)
+}
+
+func normalizeRPCHosts(primary string, extra []string) []string {
+	seen := make(map[string]struct{}, 1+len(extra))
+	out := make([]string, 0, 1+len(extra))
+	add := func(raw string) {
+		for _, part := range splitCommaHost(raw) {
+			if part == "" {
+				continue
+			}
+			if _, ok := seen[part]; ok {
+				continue
+			}
+			seen[part] = struct{}{}
+			out = append(out, part)
+		}
+	}
+	add(primary)
+	for _, h := range extra {
+		add(h)
+	}
+	return out
+}
+
+func splitCommaHost(raw string) []string {
+	var parts []string
+	start := 0
+	for i := 0; i <= len(raw); i++ {
+		if i == len(raw) || raw[i] == ',' {
+			s := trimSpace(raw[start:i])
+			if s != "" {
+				parts = append(parts, s)
+			}
+			start = i + 1
+		}
+	}
+	return parts
+}
+
+func trimSpace(s string) string {
+	i, j := 0, len(s)
+	for i < j && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+		i++
+	}
+	for j > i && (s[j-1] == ' ' || s[j-1] == '\t' || s[j-1] == '\n' || s[j-1] == '\r') {
+		j--
+	}
+	return s[i:j]
 }

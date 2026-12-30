@@ -25,9 +25,14 @@ func Execute(inputConfig configPkg.InputConfig, args []string, configFile string
 		logger.GetDefaultLogger().Fatal().Err(err).Msg("Could not load configuration file")
 	}
 
-	// Override RPC host with positional argument if provided
+	// Override RPC host(s) with positional arguments if provided
 	if len(args) > 0 && args[0] != "" {
 		inputConfig.RPCHost = args[0]
+		if len(args) > 1 {
+			inputConfig.RPCHosts = append(append([]string(nil), args...), inputConfig.RPCHosts...)
+		}
+	} else if inputConfig.RPCHost == "" && len(inputConfig.RPCHosts) > 0 {
+		inputConfig.RPCHost = inputConfig.RPCHosts[0]
 	} else if inputConfig.RPCHost == "" {
 		inputConfig.RPCHost = "http://localhost:26657"
 	}
@@ -85,6 +90,7 @@ func loadConfigFile(configFile string, config *configPkg.InputConfig) error {
 
 	// Map config keys to viper keys (using kebab-case for consistency with CLI flags)
 	v.BindEnv("rpc-host", "TMTOP_RPC_HOST")
+	v.BindEnv("rpc-hosts", "TMTOP_RPC_HOSTS")
 	v.BindEnv("provider-rpc-host", "TMTOP_PROVIDER_RPC_HOST")
 	v.BindEnv("consumer-id", "TMTOP_CONSUMER_ID")
 	v.BindEnv("refresh-rate", "TMTOP_REFRESH_RATE")
@@ -124,6 +130,9 @@ func loadConfigFile(configFile string, config *configPkg.InputConfig) error {
 	// Map viper values to config struct (only if they exist and are not zero values)
 	if v.IsSet("rpc-host") {
 		config.RPCHost = v.GetString("rpc-host")
+	}
+	if v.IsSet("rpc-hosts") {
+		config.RPCHosts = v.GetStringSlice("rpc-hosts")
 	}
 	if v.IsSet("provider-rpc-host") {
 		config.ProviderRPCHost = v.GetString("provider-rpc-host")
@@ -206,10 +215,10 @@ func main() {
 	var configFile string
 
 	rootCmd := &cobra.Command{
-		Use:     "tmtop [RPC host URL]",
+		Use:     "tmtop [RPC host URL...]",
 		Long:    "Observe the pre-voting status of any Tendermint-based blockchain.",
 		Version: version,
-		Args:    cobra.MaximumNArgs(1),
+		Args:    cobra.ArbitraryArgs,
 		Run: func(cmd *cobra.Command, args []string) {
 			Execute(config, args, configFile)
 		},
@@ -219,6 +228,7 @@ func main() {
 	rootCmd.PersistentFlags().StringVar(&configFile, "config-file", "", "Path to configuration file (default: ~/.config/tmtop/config.toml)")
 
 	// All existing flags
+	rootCmd.PersistentFlags().StringSliceVar(&config.RPCHosts, "rpc-hosts", nil, "Additional RPC host URLs for multi-RPC WebSocket fan-in (repeatable or comma-separated)")
 	rootCmd.PersistentFlags().StringVar(&config.ProviderRPCHost, "provider-rpc-host", "", "Provider chain RPC host URL")
 	rootCmd.PersistentFlags().StringVar(&config.ConsumerID, "consumer-id", "", "Consumer ID (not chain ID!)")
 	rootCmd.PersistentFlags().DurationVar(&config.RefreshRate, "refresh-rate", time.Second, "Refresh rate")
