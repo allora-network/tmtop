@@ -8,6 +8,7 @@ import (
 	"time"
 
 	butils "github.com/brynbellomy/go-utils"
+	cnstypes "github.com/cometbft/cometbft/consensus/types"
 	cptypes "github.com/cometbft/cometbft/proto/tendermint/types"
 	rpctypes "github.com/cometbft/cometbft/rpc/core/types"
 	ctypes "github.com/cometbft/cometbft/types"
@@ -117,6 +118,12 @@ func (s *State) SetCurrentRPCURL(rpcURL string) {
 	s.mu.Lock()
 	changed := s.currentRPC != rpcURL
 	s.currentRPC = rpcURL
+	if changed {
+		s.Height = 0
+		s.Round = 0
+		s.Step = 0
+		s.StartTime = time.Now()
+	}
 	s.mu.Unlock()
 
 	if changed && s.rpcChangedCh != nil {
@@ -195,15 +202,51 @@ func (s *State) ValidatorsByPeerID() map[string]TMValidator {
 	return maps.Clone(s.validatorsByPeerID)
 }
 
+// ParseRoundStep converts a CometBFT step name (as emitted by EventDataRoundState
+// and EventDataNewRound) into its numeric RoundStepType.
+func ParseRoundStep(step string) (cnstypes.RoundStepType, bool) {
+	switch step {
+	case cnstypes.RoundStepNewHeight.String():
+		return cnstypes.RoundStepNewHeight, true
+	case cnstypes.RoundStepNewRound.String():
+		return cnstypes.RoundStepNewRound, true
+	case cnstypes.RoundStepPropose.String():
+		return cnstypes.RoundStepPropose, true
+	case cnstypes.RoundStepPrevote.String():
+		return cnstypes.RoundStepPrevote, true
+	case cnstypes.RoundStepPrevoteWait.String():
+		return cnstypes.RoundStepPrevoteWait, true
+	case cnstypes.RoundStepPrecommit.String():
+		return cnstypes.RoundStepPrecommit, true
+	case cnstypes.RoundStepPrecommitWait.String():
+		return cnstypes.RoundStepPrecommitWait, true
+	case cnstypes.RoundStepCommit.String():
+		return cnstypes.RoundStepCommit, true
+	default:
+		return 0, false
+	}
+}
+
 func (s *State) AddCometBFTEvents(events []ctypes.TMEventData) {
-	// VotesByRound carries its own mutex, so no State.mu needed here.
 	for _, event := range events {
 		switch x := event.(type) {
 		case ctypes.EventDataNewRound:
 			s.VotesByRound.AddProposer(x.Height, x.Round, x.Proposer.Address.String())
+			if step, ok := ParseRoundStep(x.Step); ok {
+				s.SetConsensusHeight(x.Height, int64(x.Round), int64(step), time.Time{})
+			} else if x.Step == "" {
+				s.SetConsensusHeight(x.Height, int64(x.Round), int64(cnstypes.RoundStepNewRound), time.Time{})
+			}
+
+		case ctypes.EventDataRoundState:
+			if step, ok := ParseRoundStep(x.Step); ok {
+				s.SetConsensusHeight(x.Height, int64(x.Round), int64(step), time.Time{})
+			}
 
 		case ctypes.EventDataVote:
-			s.VotesByRound.AddVote(x.Vote.Height, x.Vote.Round, x.Vote.ValidatorAddress.String(), x.Vote.Type, x.Vote.BlockID)
+			if x.Vote != nil {
+				s.VotesByRound.AddVote(x.Vote.Height, x.Vote.Round, x.Vote.ValidatorAddress.String(), x.Vote.Type, x.Vote.BlockID)
+			}
 		}
 	}
 }
@@ -329,15 +372,49 @@ func (s *State) GetChainInfoError() error {
 	return s.ChainInfoError
 }
 
-// SetConsensusHeight records the current height/round/step/start time
-// in one locked write.
+// SetConsensusHeight monotonically advances the tracked (height, round, step)
+// tuple in one locked write. Regressive tuples — such as stale HTTP polls from
+// a lagging peer or proxy cache behind the WebSocket stream — are ignored.
+// Equal tuples refine StartTime when a non-zero timestamp is provided.
 func (s *State) SetConsensusHeight(height, round, step int64, startTime time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if height < s.Height {
+		return
+	}
+	if height == s.Height && round < s.Round {
+		return
+	}
+	if height == s.Height && round == s.Round && step < s.Step {
+		return
+	}
+
+	sameTuple := height == s.Height && round == s.Round && step == s.Step
+	sameHeightRound := height == s.Height && round == s.Round
+
 	s.Height = height
 	s.Round = round
 	s.Step = step
-	s.StartTime = startTime
+
+	if !startTime.IsZero() {
+		s.StartTime = startTime
+	} else if !sameTuple && !sameHeightRound {
+		// WebSocket consensus events do not carry StartTime; reset it when
+		// advancing to a new height or round so elapsed block time starts fresh.
+		s.StartTime = time.Now()
+	}
+}
+
+// ResetConsensusHeight clears the tracked (height, round, step) back to zero
+// so subsequent updates from a different node or chain can advance cleanly.
+func (s *State) ResetConsensusHeight() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.Height = 0
+	s.Round = 0
+	s.Step = 0
+	s.StartTime = time.Now()
 }
 
 // GetConsensusHeight returns the current height/round/step/start time.

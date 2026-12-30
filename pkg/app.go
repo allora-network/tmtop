@@ -115,13 +115,13 @@ func NewApp(config *configPkg.Config, version string) *App {
 	metricsBuilder := metrics.NewBuilder(logger, time.Now, an, asnLookup, config.HealthWindowBlocks)
 
 	app := &App{
-		Logger:         logger,
-		Version:        version,
-		Config:         config,
-		State:          state,
-		mbLogs:         mbLogs,
-		DB:             database,
-		ConsensusStore: consensusStore,
+		Logger:                  logger,
+		Version:                 version,
+		Config:                  config,
+		State:                   state,
+		mbLogs:                  mbLogs,
+		DB:                      database,
+		ConsensusStore:          consensusStore,
 		MetricsBuilder:          metricsBuilder,
 		DataFetcher:             fetcher.NewDataFetcher(config, state, logger),
 		validatorsRefreshCh:     make(chan struct{}, 1),
@@ -371,7 +371,8 @@ func (a *App) RefreshConsensus() {
 		}
 
 		ctx := context.Background()
-		if len(vals) > 0 {
+		curHeight, _, _, _ := a.State.GetConsensusHeight()
+		if len(vals) > 0 && consensus.Height >= curHeight {
 			if err := a.ConsensusStore.StoreValidators(ctx, consensus.Height, vals); err != nil {
 				a.Logger.Error().Err(err).Int64("height", consensus.Height).Msg("Failed to persist validators to database")
 			}

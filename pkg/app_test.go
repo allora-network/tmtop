@@ -201,3 +201,42 @@ func TestRefreshValidatorsStoresValidatorsWhenHeightKnown(t *testing.T) {
 	require.Len(t, app.State.GetTMValidators(), 1)
 	require.NoError(t, app.State.GetValidatorsError())
 }
+
+func TestRefreshConsensusDoesNotRegressBehindWebSocketEvents(t *testing.T) {
+	cfg := &configPkg.Config{
+		RPCHost:               "http://rpc-a:26657",
+		RefreshRate:           300 * time.Millisecond,
+		ValidatorsRefreshRate: time.Minute,
+	}
+	app, f, d, store := newTestApp(t, cfg)
+
+	val := makeTestValidator(t, 100)
+	app.State.SetTMValidators(types.TMValidators{val})
+
+	// WebSocket stream advances state to height 500, round 0, Prevote.
+	app.State.AddCometBFTEvents([]ctypes.TMEventData{
+		ctypes.EventDataRoundState{
+			Height: 500,
+			Round:  0,
+			Step:   cnstypes.RoundStepPrevote.String(),
+		},
+	})
+
+	// Subsequent HTTP /consensus_state hits a stale cache at height 499.
+	f.EXPECT().GetConsensusState().Return(&cnstypes.RoundState{
+		Height:    499,
+		Round:     0,
+		Step:      cnstypes.RoundStepCommit,
+		StartTime: time.Unix(1700000000, 0),
+	}, nil).Once()
+	// StoreValidators should NOT be called for stale height 499 < 500.
+	_ = store
+	d.EXPECT().SetState(app.State).Return().Once()
+
+	app.RefreshConsensus()
+
+	h, r, step, _ := app.State.GetConsensusHeight()
+	require.Equal(t, int64(500), h)
+	require.Equal(t, int64(0), r)
+	require.Equal(t, int64(cnstypes.RoundStepPrevote), step)
+}
