@@ -260,9 +260,11 @@ jobs:
             source = 'install'
             manifest = JSON.parse(File.read('node_modules/vite/package.json'))
             abort 'Vite in install: expected package name vite' unless manifest['name'] == 'vite'
-            check(source, manifest.fetch('version'))
-            unless manifest['version'] == root_version
-              abort "Vite in install: #{manifest['version'][0, 80]} differs from importer . vite #{root_version[0, 80]}"
+            installed = manifest.fetch('version')
+            check(source, installed)
+            entries.each do |key|
+              next if key == "vite@#{installed}"
+              abort "Vite in install: #{installed} differs from lockfile package #{key[0, 80]}"
             end
           rescue StandardError
             abort "Vite in #{source}: missing or invalid data"
