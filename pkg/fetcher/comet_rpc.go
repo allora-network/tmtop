@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"main/pkg/config"
@@ -26,6 +27,10 @@ type CometRPC struct {
 	getURL       func() string
 	logger       zerolog.Logger
 	blocksBehind uint64
+
+	clientMu     sync.Mutex
+	cachedURL    string
+	cachedClient *http.Client
 }
 
 // NewCometRPC builds an RPC client bound to the URL returned by
@@ -45,16 +50,30 @@ func (rpc *CometRPC) WithEndpoint(url string) *CometRPC {
 		getURL:       func() string { return url },
 		logger:       rpc.logger,
 		blocksBehind: rpc.blocksBehind,
+		cachedURL:    url,
+		cachedClient: http.NewClient(rpc.logger, "comet_rpc", url),
 	}
 }
 
-func (rpc *CometRPC) client() *http.Client {
-	return http.NewClient(rpc.logger, "comet_rpc", rpc.getURL())
+func (rpc *CometRPC) client() (*http.Client, string) {
+	u := rpc.getURL()
+
+	rpc.clientMu.Lock()
+	defer rpc.clientMu.Unlock()
+
+	if rpc.cachedClient != nil && rpc.cachedURL == u {
+		return rpc.cachedClient, u
+	}
+
+	c := http.NewClient(rpc.logger, "comet_rpc", u)
+	rpc.cachedURL = u
+	rpc.cachedClient = c
+	return c, u
 }
 
 func (rpc *CometRPC) request(path string, target any) error {
-	url := rpc.getURL()
-	bs, err := rpc.client().GetPlain(path)
+	c, url := rpc.client()
+	bs, err := c.GetPlain(path)
 	if err != nil {
 		return fmt.Errorf("GET %s%s: %w", url, path, err)
 	}

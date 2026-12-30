@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 
 	"main/pkg/config"
 	"main/pkg/http"
@@ -32,6 +33,10 @@ type CosmosRPCDataFetcher struct {
 	logger         zerolog.Logger
 	getURL         func() string
 	providerClient *http.Client
+
+	clientMu     sync.Mutex
+	cachedURL    string
+	cachedClient *http.Client
 
 	registry   codecTypes.InterfaceRegistry
 	parseCodec *codec.ProtoCodec
@@ -66,7 +71,19 @@ func (f *CosmosRPCDataFetcher) getProviderOrConsumerClient() *http.Client {
 }
 
 func (f *CosmosRPCDataFetcher) client() *http.Client {
-	return http.NewClient(f.logger, "cosmos_data_fetcher", f.getURL())
+	u := f.getURL()
+
+	f.clientMu.Lock()
+	defer f.clientMu.Unlock()
+
+	if f.cachedClient != nil && f.cachedURL == u {
+		return f.cachedClient
+	}
+
+	c := http.NewClient(f.logger, "cosmos_data_fetcher", u)
+	f.cachedURL = u
+	f.cachedClient = c
+	return c
 }
 
 func (f *CosmosRPCDataFetcher) abciQuery(
