@@ -100,6 +100,10 @@ jobs:
             plain_version = /\A#{triplet}#{suffix}\z/
             numeric = /\A[+-]?(?:(?:\d|\.[\d_])[\d_.:+e-]*|0x[\da-f_]+|0o[0-7_]+|0b[01_]+)\z/i
             unquoted_key = /\A(?:\.\z|(?![ynYN]\z)[a-zA-Z]|\d.*[a-zA-Z&&[^a-fA-FotxzOTXZ]])/
+            object_prototype_keys = %w[
+              constructor hasOwnProperty isPrototypeOf propertyIsEnumerable toLocaleString toString valueOf
+              __proto__ __defineGetter__ __defineSetter__ __lookupGetter__ __lookupSetter__
+            ]
             YAML.parse_stream(text).each do |node|
               if node.scalar? && !node.quoted
                 value = node.value
@@ -111,6 +115,7 @@ jobs:
               next unless node.mapping?
               keys = node.children.each_slice(2).map do |key, _|
                 abort 'Vite in lockfile: expected string key' unless key.scalar? && key.to_ruby == key.value
+                abort "Vite in lockfile: Object.prototype key #{key.value}" if object_prototype_keys.include?(key.value)
                 abort 'Vite in lockfile: unsupported unquoted key' unless key.quoted || unquoted_key.match?(key.value) || plain_version.match?(key.value)
                 key.value
               end
