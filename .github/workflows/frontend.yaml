@@ -151,14 +151,15 @@ jobs:
               if record.key?('name') && (record['name'] == 'vite') != vite
                 abort "Vite in lockfile: conflicting name for #{key}"
               end
+              integrity = resolution['integrity']
+              unless resolution.keys == ['integrity'] && integrity.is_a?(String) && integrity.match?(/\Asha512-\S+\z/)
+                abort "Vite in lockfile: invalid resolution for #{key[0, 80]}"
+              end
               next unless vite
               entries << key
               version = key.delete_prefix('vite@')
               check(source, version)
               abort "Vite in lockfile: conflicting version for #{key}" unless record.fetch('version', version) == version
-              unless resolution.keys == ['integrity'] && resolution['integrity'] =~ /\Asha512-\S+\z/
-                abort "Vite in lockfile: invalid resolution for #{key}"
-              end
             end
             abort 'Vite in lockfile: no entry' if entries.empty?
 
