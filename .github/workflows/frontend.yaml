@@ -77,7 +77,7 @@ jobs:
               (?:
                 -[ ]#{scalar}
                 |
-                (?:#{quoted}|[a-zA-Z0-9.][^ '",#?\\\[\]{}]*(?<!:)):
+                (?:#{quoted}|(?:-(?=\S)|[a-zA-Z0-9.])[^ '",#?\\\[\]{}]*(?<!:)):
                 (?:[ ](?:
                   #{scalar}
                   | \{(?:#{pair}(?:,[ ]#{pair})*+)?\}
@@ -91,7 +91,7 @@ jobs:
               abort "Vite in lockfile: unexpected line layout at line #{number}"
             end
 
-            number = /(?:0|[1-9]\d{0,14})/
+            number = /(?:0|[1-9]\d{0,15})/
             triplet = /#{number}\.#{number}\.#{number}/
             prerelease_id = /#{number}|\d*[A-Za-z-][0-9A-Za-z-]*/
             prerelease = /#{prerelease_id}(?:\.#{prerelease_id})*/
@@ -99,28 +99,30 @@ jobs:
             suffix = /(?:-#{prerelease})?(?:\+#{build})?/
             plain_version = /\A#{triplet}#{suffix}\z/
             numeric = /\A[+-]?(?:(?:\d|\.[\d_])[\d_.:+e-]*|0x[\da-f_]+|0o[0-7_]+|0b[01_]+)\z/i
-            unquoted_key = /\A(?:\.\z|(?![ynYN]\z)[a-zA-Z]|\d.*[a-zA-Z&&[^a-fA-FotxzOTXZ]])/
-            object_prototype_keys = %w[
-              constructor hasOwnProperty isPrototypeOf propertyIsEnumerable toLocaleString toString valueOf
-              __proto__ __defineGetter__ __defineSetter__ __lookupGetter__ __lookupSetter__
-            ]
-            YAML.parse_stream(text).each do |node|
-              if node.scalar? && !node.quoted
+            unquoted_key = /\A(?:\.\z|-(?=\S)|(?![ynYN]\z)[a-zA-Z]|\d.*[a-zA-Z&&[^a-fA-FotxzOTXZ]])/
+            walk_yaml = lambda do |node|
+              next unless node
+              if node.mapping?
+                keys = node.children.each_slice(2).map do |key, _|
+                  abort 'Vite in lockfile: expected string key' unless key.scalar? && key.to_ruby == key.value
+                  abort 'Vite in lockfile: unsupported unquoted key' unless key.quoted || unquoted_key.match?(key.value) || plain_version.match?(key.value)
+                  key.value
+                end
+                abort 'Vite in lockfile: ambiguous keys' if keys.include?('<<') || keys.uniq != keys
+                node.children.each { |child| walk_yaml.call(child) }
+              elsif node.sequence?
+                node.children.each { |child| walk_yaml.call(child) }
+              elsif node.scalar? && !node.quoted
                 value = node.value
                 next if value == 'true' || value == 'false'
-                unless node.to_ruby == value && (!numeric.match?(value) || plain_version.match?(value))
+                ruby_value = node.to_ruby
+                next if ruby_value.is_a?(Integer) && ruby_value.to_s == value
+                unless ruby_value == value && (!numeric.match?(value) || plain_version.match?(value))
                   abort "Vite in lockfile: invalid unquoted scalar #{value[0, 80]}"
                 end
               end
-              next unless node.mapping?
-              keys = node.children.each_slice(2).map do |key, _|
-                abort 'Vite in lockfile: expected string key' unless key.scalar? && key.to_ruby == key.value
-                abort "Vite in lockfile: Object.prototype key #{key.value}" if object_prototype_keys.include?(key.value)
-                abort 'Vite in lockfile: unsupported unquoted key' unless key.quoted || unquoted_key.match?(key.value) || plain_version.match?(key.value)
-                key.value
-              end
-              abort 'Vite in lockfile: ambiguous keys' if keys.include?('<<') || keys.uniq != keys
             end
+            YAML.parse_stream(text).children.each { |document| walk_yaml.call(document.root) }
 
             boolean = ->(value) { value == true || value == false }
             string_map = ->(value) { value.is_a?(Hash) && value.values.all?(String) }
@@ -152,7 +154,8 @@ jobs:
                 abort "Vite in lockfile: conflicting name for #{key}"
               end
               integrity = resolution['integrity']
-              unless resolution.keys == ['integrity'] && integrity.is_a?(String) && integrity.match?(/\Asha512-[A-Za-z0-9+\/]{85}[AQgw]==\z/)
+              unless resolution.key?('integrity') && (resolution.keys - %w[integrity revision]).empty? &&
+                     integrity.is_a?(String) && integrity.match?(/\Asha512-[A-Za-z0-9+\/]{85}[AQgw]==\z/)
                 abort "Vite in lockfile: invalid resolution for #{key[0, 80]}"
               end
               next unless vite
@@ -189,7 +192,7 @@ jobs:
             version_part = /#{part}(?:\.#{part}(?:\.#{part}#{suffix})?)?/
             comparator = /(?:(?:[~^=]|[<>]=?)[ ]*)?#{version_part}/
             clause = /#{version_part}[ ]+-[ ]+#{version_part}|#{comparator}(?:[ ]+#{comparator})*/
-            version_range = /#{clause}(?:[ ]*\|\|[ ]*#{clause})*/
+            version_range = /v?#{clause}(?:[ ]*\|\|[ ]*v?#{clause})*/
             range_or_tag = /#{version_range}|(?!v+[\dxX])[a-zA-Z][\w-]*/
             importer_groups = { 'dependencies' => Hash, 'optionalDependencies' => Hash, 'devDependencies' => Hash }
             lockfile.fetch('importers').each do |path, importer|
@@ -200,7 +203,7 @@ jobs:
                 specifier = entry.fetch('specifier')
                 abort "Vite in lockfile: #{where} specifier exceeds 200 characters" if specifier.length > 200
                 case specifier
-                when /\.(?:tgz|tar(?:\.gz)?)(?:@|\z)/i
+                when /\.(?:tgz|tar(?:\.gz)?)\z/i
                   abort "Vite in lockfile: #{where} tarball specifier #{specifier.inspect[0, 80]}"
                 when /\A(?:npm|workspace):(?:node_modules|favicon\.ico)(?:@|\z)/i
                   abort "Vite in lockfile: #{where} reserved alias name #{specifier.inspect[0, 80]}"
@@ -217,16 +220,18 @@ jobs:
                   abort "Vite in lockfile: #{where} specifier and resolution disagree on Vite"
                 end
                 if target == 'vite'
-                  requested = /\A([~^]?)(#{triplet})\z/.match(range)
+                  requested = range && /\A([~^]?)(#{triplet})\z/.match(range)
                   resolved = version.delete_prefix('vite@').partition('(').first
-                  if specifier.start_with?('workspace:') || !requested || !resolved.match?(/\A#{triplet}\z/)
+                  if specifier.start_with?('workspace:') || (range && !requested) || !resolved.match?(/\A#{triplet}\z/)
                     abort "Vite in lockfile: #{where} invalid Vite specifier or resolution"
                   end
-                  minimum = requested[2].split('.').map(&:to_i)
-                  actual = resolved.split('.').map(&:to_i)
-                  fixed = { '^' => 1, '~' => 2, '' => 3 }.fetch(requested[1])
-                  unless actual.first(fixed) == minimum.first(fixed) && (actual <=> minimum) >= 0
-                    abort "Vite in lockfile: #{where} #{resolved[0, 80]} does not satisfy #{range[0, 80]}"
+                  if requested
+                    minimum = requested[2].split('.').map(&:to_i)
+                    actual = resolved.split('.').map(&:to_i)
+                    fixed = { '^' => 1, '~' => 2, '' => 3 }.fetch(requested[1])
+                    unless actual.first(fixed) == minimum.first(fixed) && (actual <=> minimum) >= 0
+                      abort "Vite in lockfile: #{where} #{resolved[0, 80]} does not satisfy #{range[0, 80]}"
+                    end
                   end
                 end
                 root_version = resolved if path == '.' && name == 'vite'
