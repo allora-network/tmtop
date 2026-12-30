@@ -92,6 +92,7 @@ func loadConfigFile(configFile string, config *configPkg.InputConfig) error {
 	v.BindEnv("chain-info-refresh-rate", "TMTOP_CHAIN_INFO_REFRESH_RATE")
 	v.BindEnv("upgrade-refresh-rate", "TMTOP_UPGRADE_REFRESH_RATE")
 	v.BindEnv("block-time-refresh-rate", "TMTOP_BLOCK_TIME_REFRESH_RATE")
+	v.BindEnv("net-info-refresh-rate", "TMTOP_NET_INFO_REFRESH_RATE")
 	v.BindEnv("chain-type", "TMTOP_CHAIN_TYPE")
 	v.BindEnv("verbose", "TMTOP_VERBOSE")
 	v.BindEnv("disable-emojis", "TMTOP_DISABLE_EMOJIS")
@@ -144,6 +145,9 @@ func loadConfigFile(configFile string, config *configPkg.InputConfig) error {
 	}
 	if v.IsSet("block-time-refresh-rate") {
 		config.BlockTimeRefreshRate = v.GetDuration("block-time-refresh-rate")
+	}
+	if v.IsSet("net-info-refresh-rate") {
+		config.NetInfoRefreshRate = v.GetDuration("net-info-refresh-rate")
 	}
 	if v.IsSet("chain-type") {
 		config.ChainType = v.GetString("chain-type")
@@ -221,10 +225,11 @@ func main() {
 	rootCmd.PersistentFlags().BoolVar(&config.Verbose, "verbose", false, "Display more debug logs")
 	rootCmd.PersistentFlags().BoolVar(&config.DisableEmojis, "disable-emojis", false, "Disable emojis in output")
 	rootCmd.PersistentFlags().StringVar(&config.ChainType, "chain-type", "cosmos-rpc", "Chain type. Allowed values are: 'cosmos-rpc', 'cosmos-lcd', 'tendermint'")
-	rootCmd.PersistentFlags().DurationVar(&config.ValidatorsRefreshRate, "validators-refresh-rate", time.Minute, "Validators refresh rate")
+	rootCmd.PersistentFlags().DurationVar(&config.ValidatorsRefreshRate, "validators-refresh-rate", configPkg.DefaultValidatorsRefreshRate, "Validators refresh rate")
 	rootCmd.PersistentFlags().DurationVar(&config.ChainInfoRefreshRate, "chain-info-refresh-rate", 5*time.Minute, "Chain info refresh rate")
 	rootCmd.PersistentFlags().DurationVar(&config.UpgradeRefreshRate, "upgrade-refresh-rate", 30*time.Minute, "Upgrades refresh rate")
 	rootCmd.PersistentFlags().DurationVar(&config.BlockTimeRefreshRate, "block-time-refresh-rate", 30*time.Second, "Block time refresh rate")
+	rootCmd.PersistentFlags().DurationVar(&config.NetInfoRefreshRate, "net-info-refresh-rate", configPkg.DefaultNetInfoRefreshRate, "Net info refresh rate")
 	rootCmd.PersistentFlags().StringVar(&config.LCDHost, "lcd-host", "", "LCD API host URL")
 	rootCmd.PersistentFlags().StringVar(&config.DebugFile, "debug-file", "", "Path to file to write debug info/logs to")
 	rootCmd.PersistentFlags().Int64Var(&config.HaltHeight, "halt-height", 0, "Custom halt-height")

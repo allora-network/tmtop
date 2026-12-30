@@ -52,9 +52,10 @@ type State struct {
 	ProposalsByRound *butils.SortedMap[int64, *butils.SortedMap[int32, butils.Set[string]]]
 
 	// RPC management. Guarded by the main mu.
-	currentRPC string
-	knownRPCs  *butils.OrderedMap[string, RPC]
-	rpcPeers   *butils.OrderedMap[string, []Peer]
+	currentRPC   string
+	knownRPCs    *butils.OrderedMap[string, RPC]
+	rpcPeers     *butils.OrderedMap[string, []Peer]
+	rpcChangedCh chan struct{}
 
 	// Error tracking
 	ConsensusStateError  error
@@ -97,6 +98,7 @@ func NewState(firstRPC string, logger zerolog.Logger) *State {
 		currentRPC:         firstRPC,
 		knownRPCs:          butils.NewOrderedMap[string, RPC](),
 		rpcPeers:           butils.NewOrderedMap[string, []Peer](),
+		rpcChangedCh:       make(chan struct{}, 1),
 	}
 }
 
@@ -113,9 +115,22 @@ func (s *State) CurrentRPC() RPC {
 
 func (s *State) SetCurrentRPCURL(rpcURL string) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
+	changed := s.currentRPC != rpcURL
 	s.currentRPC = rpcURL
+	s.mu.Unlock()
+
+	if changed && s.rpcChangedCh != nil {
+		select {
+		case s.rpcChangedCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// RPCChanged returns a channel signaled whenever SetCurrentRPCURL switches to
+// a different RPC endpoint.
+func (s *State) RPCChanged() <-chan struct{} {
+	return s.rpcChangedCh
 }
 
 func (s *State) KnownRPCByURL(url string) (RPC, bool) {
@@ -282,6 +297,12 @@ func (s *State) SetValidatorsError(err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ValidatorsError = err
+}
+
+func (s *State) GetValidatorsError() error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.ValidatorsError
 }
 
 func (s *State) SetUpgradePlanError(err error) {

@@ -24,7 +24,6 @@ import (
 	"main/pkg/types"
 
 	butils "github.com/brynbellomy/go-utils"
-	cnstypes "github.com/cometbft/cometbft/consensus/types"
 	ctypes "github.com/cometbft/cometbft/types"
 	"github.com/rs/zerolog"
 )
@@ -47,6 +46,9 @@ type App struct {
 	topologyServer *tmhttp.Server
 
 	IsPaused atomic.Bool
+
+	validatorsRefreshCh     chan struct{}
+	validatorsRetryCooldown time.Duration
 
 	chStop    chan struct{}
 	closeOnce sync.Once
@@ -120,10 +122,12 @@ func NewApp(config *configPkg.Config, version string) *App {
 		mbLogs:         mbLogs,
 		DB:             database,
 		ConsensusStore: consensusStore,
-		MetricsBuilder: metricsBuilder,
-		DataFetcher:    fetcher.NewDataFetcher(config, state, logger),
-		chStop:         make(chan struct{}),
-		wgDone:         &sync.WaitGroup{},
+		MetricsBuilder:          metricsBuilder,
+		DataFetcher:             fetcher.NewDataFetcher(config, state, logger),
+		validatorsRefreshCh:     make(chan struct{}, 1),
+		validatorsRetryCooldown: 2 * time.Second,
+		chStop:                  make(chan struct{}),
+		wgDone:                  &sync.WaitGroup{},
 	}
 	// Display needs a pointer to the pause flag so its input handler
 	// can toggle it in-place.
@@ -155,12 +159,18 @@ func (a *App) Start() {
 	c := crawler.New(a.Config.RPCHost, a.DataFetcher, a.State, a.Logger, a.chStop)
 	a.spawn(c.Run)
 
+	netInfoRefreshRate := a.Config.NetInfoRefreshRate
+	if netInfoRefreshRate <= 0 {
+		netInfoRefreshRate = configPkg.DefaultNetInfoRefreshRate
+	}
+
 	a.spawnRefresher("consensus", a.Config.RefreshRate, a.RefreshConsensus)
+	a.spawn(a.runValidatorsRefresher)
 	a.spawnRefresher("comet-node-info", a.Config.ChainInfoRefreshRate, a.RefreshCometNodeInfo)
 	a.spawnRefresher("upgrade", a.Config.UpgradeRefreshRate, a.RefreshUpgrade)
 	a.spawnRefresher("block-time", a.Config.BlockTimeRefreshRate, a.RefreshBlockTime)
 	a.spawnRefresher("mempool", a.Config.BlockTimeRefreshRate, a.RefreshMempool)
-	a.spawnRefresher("net-info", a.Config.RefreshRate, a.RefreshNetInfo)
+	a.spawnRefresher("net-info", netInfoRefreshRate, a.RefreshNetInfo)
 	a.spawnRefresher("health", a.Config.HealthRefreshRate, a.RefreshHealthMetrics)
 
 	a.spawn(a.SubscribeCometBFT)
@@ -245,31 +255,92 @@ func (a *App) ServeTopology() {
 	}
 }
 
+// TriggerValidatorsRefresh requests an out-of-band validator refresh without
+// blocking. Signals coalesce when a refresh is already pending.
+func (a *App) TriggerValidatorsRefresh() {
+	if a.validatorsRefreshCh == nil {
+		return
+	}
+	select {
+	case a.validatorsRefreshCh <- struct{}{}:
+	default:
+	}
+}
+
+// runValidatorsRefresher fetches the validator set at startup, on every
+// ValidatorsRefreshRate tick, immediately on RPC switch, and when triggered
+// while the cached validator set is empty.
+func (a *App) runValidatorsRefresher() {
+	defer a.HandlePanic()
+
+	interval := a.Config.ValidatorsRefreshRate
+	if interval <= 0 {
+		interval = configPkg.DefaultValidatorsRefreshRate
+	}
+
+	lastAttempt := time.Now()
+	a.RefreshValidators()
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	rpcChanged := a.State.RPCChanged()
+
+	for {
+		select {
+		case <-a.chStop:
+			return
+		case <-ticker.C:
+			lastAttempt = time.Now()
+			a.RefreshValidators()
+		case <-rpcChanged:
+			lastAttempt = time.Now()
+			a.RefreshValidators()
+			ticker.Reset(interval)
+		case <-a.validatorsRefreshCh:
+			if len(a.State.GetTMValidators()) == 0 {
+				if a.validatorsRetryCooldown <= 0 || time.Since(lastAttempt) >= a.validatorsRetryCooldown {
+					lastAttempt = time.Now()
+					a.RefreshValidators()
+					ticker.Reset(interval)
+				}
+			}
+		}
+	}
+}
+
+func (a *App) RefreshValidators() {
+	if a.IsPaused.Load() {
+		return
+	}
+
+	vals, err := a.DataFetcher.GetValidators()
+	if err != nil {
+		a.Logger.Error().Err(err).Msg("Could not fetch validators")
+		a.State.SetValidatorsError(err)
+		a.DisplayWrapper.SetState(a.State)
+		return
+	}
+
+	a.State.SetTMValidators(vals)
+	a.State.SetValidatorsError(nil)
+
+	if height, _, _, _ := a.State.GetConsensusHeight(); height > 0 && len(vals) > 0 {
+		ctx := context.Background()
+		if err := a.ConsensusStore.StoreValidators(ctx, height, vals); err != nil {
+			a.Logger.Error().Err(err).Int64("height", height).Msg("Failed to persist validators to database")
+		}
+	}
+
+	a.DisplayWrapper.SetState(a.State)
+}
+
 func (a *App) RefreshConsensus() {
 	if a.IsPaused.Load() {
 		return
 	}
 
-	var wg sync.WaitGroup
-	var consensus *cnstypes.RoundState
-	var vals []types.TMValidator
-	var consErr error
-	var valsErr error
-
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		consensus, consErr = a.DataFetcher.GetConsensusState()
-	}()
-
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		vals, valsErr = a.DataFetcher.GetValidators()
-	}()
-
-	wg.Wait()
-
+	consensus, consErr := a.DataFetcher.GetConsensusState()
 	if consErr != nil {
 		a.Logger.Error().Err(consErr).Msg("Could not fetch consensus data")
 		a.State.SetConsensusStateError(consErr)
@@ -277,15 +348,12 @@ func (a *App) RefreshConsensus() {
 		return
 	}
 
-	if valsErr != nil {
-		a.Logger.Error().Err(valsErr).Msg("Could not fetch validators")
-		a.State.SetConsensusStateError(valsErr)
-		a.DisplayWrapper.SetState(a.State)
-		return
-	}
-
-	a.State.SetTMValidators(vals)
 	a.State.SetConsensusStateError(nil)
+
+	vals := a.State.GetTMValidators()
+	if len(vals) == 0 {
+		a.TriggerValidatorsRefresh()
+	}
 
 	if consensus != nil {
 		a.State.SetConsensusHeight(consensus.Height, int64(consensus.Round), int64(consensus.Step), consensus.StartTime)
@@ -303,8 +371,10 @@ func (a *App) RefreshConsensus() {
 		}
 
 		ctx := context.Background()
-		if err := a.ConsensusStore.StoreValidators(ctx, consensus.Height, vals); err != nil {
-			a.Logger.Error().Err(err).Int64("height", consensus.Height).Msg("Failed to persist validators to database")
+		if len(vals) > 0 {
+			if err := a.ConsensusStore.StoreValidators(ctx, consensus.Height, vals); err != nil {
+				a.Logger.Error().Err(err).Int64("height", consensus.Height).Msg("Failed to persist validators to database")
+			}
 		}
 		for hr, roundData := range a.State.VotesByRound.Iter() {
 			if err := a.ConsensusStore.StoreRoundData(ctx, hr.Height, hr.Round, roundData, vals); err != nil {

@@ -69,6 +69,10 @@ upgrade-refresh-rate = "30m"
 # How often to recalculate average block time
 block-time-refresh-rate = "30s"
 
+# Net info refresh rate
+# How often to fetch peer connection info from /net_info
+net-info-refresh-rate = "10s"
+
 # ==============================================================================
 # Display Options
 # ==============================================================================

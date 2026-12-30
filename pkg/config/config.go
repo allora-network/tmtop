@@ -6,6 +6,11 @@ import (
 	"time"
 )
 
+const (
+	DefaultValidatorsRefreshRate = time.Minute
+	DefaultNetInfoRefreshRate    = 10 * time.Second
+)
+
 type InputConfig struct {
 	RPCHost               string
 	ProviderRPCHost       string
@@ -15,6 +20,7 @@ type InputConfig struct {
 	ChainInfoRefreshRate  time.Duration
 	UpgradeRefreshRate    time.Duration
 	BlockTimeRefreshRate  time.Duration
+	NetInfoRefreshRate    time.Duration
 	ChainType             string
 	Verbose               bool
 	DisableEmojis         bool
@@ -98,15 +104,26 @@ func ParseAndValidateConfig(input InputConfig) (*Config, error) {
 		timezone = parsedTimezone
 	}
 
+	validatorsRefreshRate := input.ValidatorsRefreshRate
+	if validatorsRefreshRate <= 0 {
+		validatorsRefreshRate = DefaultValidatorsRefreshRate
+	}
+
+	netInfoRefreshRate := input.NetInfoRefreshRate
+	if netInfoRefreshRate <= 0 {
+		netInfoRefreshRate = DefaultNetInfoRefreshRate
+	}
+
 	config := &Config{
 		RPCHost:               input.RPCHost,
 		ProviderRPCHost:       input.ProviderRPCHost,
 		ConsumerID:            input.ConsumerID,
 		RefreshRate:           input.RefreshRate,
-		ValidatorsRefreshRate: input.ValidatorsRefreshRate,
+		ValidatorsRefreshRate: validatorsRefreshRate,
 		ChainInfoRefreshRate:  input.ChainInfoRefreshRate,
 		UpgradeRefreshRate:    input.UpgradeRefreshRate,
 		BlockTimeRefreshRate:  input.BlockTimeRefreshRate,
+		NetInfoRefreshRate:    netInfoRefreshRate,
 		ChainType:             chainType,
 		Verbose:               input.Verbose,
 		DisableEmojis:         input.DisableEmojis,
@@ -141,6 +158,7 @@ type Config struct {
 	ChainInfoRefreshRate  time.Duration
 	UpgradeRefreshRate    time.Duration
 	BlockTimeRefreshRate  time.Duration
+	NetInfoRefreshRate    time.Duration
 	ChainType             ChainType
 	Verbose               bool
 	DisableEmojis         bool
