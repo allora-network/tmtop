@@ -1,0 +1,13 @@
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /pkg/topology/embed/frontend
+    schedule:
+      interval: weekly
+    groups:
+      frontend:
+        applies-to: version-updates
+        patterns: ['*']
+    ignore:
+      - dependency-name: '*'
+        update-types: ['version-update:semver-major']

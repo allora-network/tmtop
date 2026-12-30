@@ -1,0 +1,273 @@
+name: Frontend
+
+on:
+  pull_request:
+    paths:
+      - 'pkg/topology/embed/frontend/**'
+      - '.github/workflows/frontend.yaml'
+  push:
+    branches: [main]
+    paths:
+      - 'pkg/topology/embed/frontend/**'
+      - '.github/workflows/frontend.yaml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: pkg/topology/embed/frontend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 12.15.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Check Vite version
+        run: |
+          ruby -ryaml -rjson <<'RUBY'
+          def check(source, version)
+            if version.is_a?(String) && (match = /\A6\.(0|[1-9]\d{0,14})\.(0|[1-9]\d{0,14})\z/.match(version))
+              minor, patch = match.captures.map(&:to_i)
+              return if minor > 4 || (minor == 4 && patch >= 6)
+            end
+            abort "Vite in #{source}: invalid version #{version.inspect[0, 80]}"
+          end
+
+          def mapping(value, where, fields)
+            abort "Vite in lockfile: expected #{where} mapping" unless value.is_a?(Hash)
+            value.each do |field, item|
+              type = fields[field]
+              abort "Vite in lockfile: #{where} invalid field #{field[0, 80]}" unless type && type === item
+            end
+            value
+          end
+
+          def each_dependency(record, where, groups, metadata = {})
+            mapping(record, where, groups.merge(metadata))
+            seen = {}
+            groups.each_key do |group|
+              record.fetch(group, {}).each do |name, entry|
+                abort "Vite in lockfile: #{where} repeated dependency #{name[0, 40]}" if seen[name]
+                seen[name] = true
+                yield "#{where} #{group} #{name[0, 40]}", name, entry
+              end
+            end
+          end
+
+          begin
+            source = 'lockfile'
+            text = File.binread('pnpm-lock.yaml')
+            quoted = /'(?:[^']++|'')*+'/
+            scalar, item = [/./, /[^,\[\]{}]/].map do |char|
+              /#{quoted}|(?:[a-zA-Z0-9^~<.]|=(?=#{char}))(?:(?!: | #)#{char})*+(?<![: ])/
+            end
+            pair = /(?:#{quoted}|[a-zA-Z][\w-]*+): #{item}/
+            layout = /
+              \A(?=[ -~&&[^"]]*+\z)(?:[ ]{2})*+
+              (?:
+                -[ ]#{scalar}
+                |
+                (?:#{quoted}|(?:-(?=\S)|[a-zA-Z0-9.])[^ '",#?\\\[\]{}]*(?<!:)):
+                (?:[ ](?:
+                  #{scalar}
+                  | \{(?:#{pair}(?:,[ ]#{pair})*+)?\}
+                  | \[#{item}(?:,[ ]#{item})*+\]
+                ))?
+              )\z
+            /x
+            text.each_line.with_index(1) do |line, number|
+              line.sub!(/\r?\n\z/, '')
+              next if line.empty? || layout.match?(line)
+              abort "Vite in lockfile: unexpected line layout at line #{number}"
+            end
+
+            number = /(?:0|[1-9]\d{0,15})/
+            triplet = /#{number}\.#{number}\.#{number}/
+            prerelease_id = /#{number}|\d*[A-Za-z-][0-9A-Za-z-]*/
+            prerelease = /#{prerelease_id}(?:\.#{prerelease_id})*/
+            build = /[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*/
+            suffix = /(?:-#{prerelease})?(?:\+#{build})?/
+            plain_version = /\A#{triplet}#{suffix}\z/
+            numeric = /\A[+-]?(?:(?:\d|\.[\d_])[\d_.:+e-]*|0x[\da-f_]+|0o[0-7_]+|0b[01_]+)\z/i
+            unquoted_key = /\A(?:\.\z|-(?=\S)|(?![ynYN]\z)[a-zA-Z]|\d.*[a-zA-Z&&[^a-fA-FotxzOTXZ]])/
+            walk_yaml = lambda do |node|
+              next unless node
+              if node.mapping?
+                keys = node.children.each_slice(2).map do |key, _|
+                  abort 'Vite in lockfile: expected string key' unless key.scalar? && key.to_ruby == key.value
+                  abort 'Vite in lockfile: unsupported unquoted key' unless key.quoted || unquoted_key.match?(key.value) || plain_version.match?(key.value)
+                  key.value
+                end
+                abort 'Vite in lockfile: ambiguous keys' if keys.include?('<<') || keys.uniq != keys
+                node.children.each { |child| walk_yaml.call(child) }
+              elsif node.sequence?
+                node.children.each { |child| walk_yaml.call(child) }
+              elsif node.scalar? && !node.quoted
+                value = node.value
+                next if value == 'true' || value == 'false'
+                ruby_value = node.to_ruby
+                next if ruby_value.is_a?(Integer) && ruby_value.to_s == value
+                unless ruby_value == value && (!numeric.match?(value) || plain_version.match?(value))
+                  abort "Vite in lockfile: invalid unquoted scalar #{value[0, 80]}"
+                end
+              end
+            end
+            YAML.parse_stream(text).children.each { |document| walk_yaml.call(document.root) }
+
+            boolean = ->(value) { value == true || value == false }
+            string_map = ->(value) { value.is_a?(Hash) && value.values.all?(String) }
+            string_list = ->(value) { value.is_a?(Array) && value.all?(String) }
+            settings = lambda do |value|
+              mapping(value, 'settings', 'autoInstallPeers' => boolean, 'excludeLinksFromLockfile' => boolean)
+            end
+            peer_meta = lambda do |value|
+              value.is_a?(Hash) && value.values.all? { |meta| mapping(meta, 'peer metadata', 'optional' => boolean) }
+            end
+            lockfile = mapping(YAML.safe_load(text), 'root', 'lockfileVersion' => String, 'settings' => settings,
+                               'importers' => Hash, 'packages' => Hash, 'snapshots' => Hash)
+            abort 'Vite in lockfile: expected lockfileVersion 9.0' unless lockfile['lockfileVersion'] == '9.0'
+            packages = lockfile.fetch('packages')
+            package_fields = {
+              'resolution' => Hash, 'engines' => string_map, 'peerDependencies' => string_map,
+              'cpu' => string_list, 'os' => string_list, 'libc' => string_list, 'bundledDependencies' => string_list,
+              'hasBin' => boolean, 'deprecated' => String, 'name' => String, 'version' => String,
+              'peerDependenciesMeta' => peer_meta
+            }
+            entries = []
+            packages.each do |key, record|
+              where = "package #{key[0, 80]}"
+              abort "Vite in lockfile: invalid #{where}" if key.match?(/[()]/)
+              mapping(record, where, package_fields)
+              resolution = record.fetch('resolution')
+              vite = key.start_with?('vite@')
+              if record.key?('name') && (record['name'] == 'vite') != vite
+                abort "Vite in lockfile: conflicting name for #{key}"
+              end
+              integrity = resolution['integrity']
+              unless resolution.key?('integrity') && (resolution.keys - %w[integrity revision]).empty? &&
+                     integrity.is_a?(String) && integrity.match?(/\Asha512-[A-Za-z0-9+\/]{85}[AQgw]==\z/)
+                abort "Vite in lockfile: invalid resolution for #{key[0, 80]}"
+              end
+              next unless vite
+              entries << key
+              version = key.delete_prefix('vite@')
+              check(source, version)
+              abort "Vite in lockfile: conflicting version for #{key}" unless record.fetch('version', version) == version
+            end
+            abort 'Vite in lockfile: no entry' if entries.empty?
+
+            snapshots = lockfile.fetch('snapshots')
+            root_version = nil
+            snapshot_refs = {}
+            snapshot_bases = {}
+            peers = {}
+            collect_peers = lambda do |where, value|
+              unless value.match?(/\A[^()]++(?<peer>\([^()]++\g<peer>*\))*\z/)
+                abort "Vite in lockfile: #{where} invalid peer suffix #{value[0, 80]}"
+              end
+              value.scan(/\((vite@[^()]*)/) { |peer,| peers[peer] ||= where }
+            end
+            collect = lambda do |where, name, value|
+              if value.start_with?('npm:', 'workspace:', 'catalog:')
+                abort "Vite in lockfile: #{where} invalid version #{value.inspect[0, 80]}"
+              end
+              collect_peers.call(where, value)
+              value = "vite@#{value}" if name == 'vite'
+              snapshot_refs[value] ||= where if value.start_with?('vite@')
+            end
+
+            name_part = /[\w~-][\w.~-]*/
+            package_name = %r{(?!_)(?:@#{name_part}/)?#{name_part}}
+            part = /#{number}|[xX*](?!\.\d)/
+            version_part = /#{part}(?:\.#{part}(?:\.#{part}#{suffix})?)?/
+            comparator = /(?:(?:[~^=]|[<>]=?)[ ]*)?#{version_part}/
+            clause = /#{version_part}[ ]+-[ ]+#{version_part}|#{comparator}(?:[ ]+#{comparator})*/
+            version_range = /v?#{clause}(?:[ ]*\|\|[ ]*v?#{clause})*/
+            range_or_tag = /#{version_range}|(?!v+[\dxX])[a-zA-Z][\w-]*/
+            importer_groups = { 'dependencies' => Hash, 'optionalDependencies' => Hash, 'devDependencies' => Hash }
+            lockfile.fetch('importers').each do |path, importer|
+              each_dependency(importer, "importer #{path[0, 60]}", importer_groups) do |where, name, entry|
+                mapping(entry, where, 'specifier' => String, 'version' => String)
+                version = entry.fetch('version')
+                collect.call(where, name, version)
+                specifier = entry.fetch('specifier')
+                abort "Vite in lockfile: #{where} specifier exceeds 200 characters" if specifier.length > 200
+                case specifier
+                when /\.(?:tgz|tar(?:\.gz)?)\z/i
+                  abort "Vite in lockfile: #{where} tarball specifier #{specifier.inspect[0, 80]}"
+                when /\A(?:npm|workspace):(?:node_modules|favicon\.ico)(?:@|\z)/i
+                  abort "Vite in lockfile: #{where} reserved alias name #{specifier.inspect[0, 80]}"
+                when /\Anpm:(#{package_name})(?:@(#{range_or_tag}))?\z/
+                  target, range = $1, $2
+                when /\Aworkspace:(?:(#{package_name})@)?(#{version_range}|[~^])\z/
+                  target, range = $1 || name, $2
+                when /\A#{range_or_tag}\z/
+                  target, range = name, specifier
+                else
+                  abort "Vite in lockfile: #{where} unsupported specifier #{specifier.inspect[0, 80]}"
+                end
+                unless (target == 'vite') == (name == 'vite' || version.start_with?('vite@'))
+                  abort "Vite in lockfile: #{where} specifier and resolution disagree on Vite"
+                end
+                if target == 'vite'
+                  requested = range && /\A([~^]?)(#{triplet})\z/.match(range)
+                  resolved = version.delete_prefix('vite@').partition('(').first
+                  if specifier.start_with?('workspace:') || (range && !requested) || !resolved.match?(/\A#{triplet}\z/)
+                    abort "Vite in lockfile: #{where} invalid Vite specifier or resolution"
+                  end
+                  if requested
+                    minimum = requested[2].split('.').map(&:to_i)
+                    actual = resolved.split('.').map(&:to_i)
+                    fixed = { '^' => 1, '~' => 2, '' => 3 }.fetch(requested[1])
+                    unless actual.first(fixed) == minimum.first(fixed) && (actual <=> minimum) >= 0
+                      abort "Vite in lockfile: #{where} #{resolved[0, 80]} does not satisfy #{range[0, 80]}"
+                    end
+                  end
+                end
+                root_version = resolved if path == '.' && name == 'vite'
+              end
+            end
+            snapshot_groups = { 'dependencies' => string_map, 'optionalDependencies' => string_map }
+            snapshot_meta = { 'transitivePeerDependencies' => string_list, 'optional' => boolean }
+            snapshots.each do |key, snapshot|
+              where = "snapshot #{key[0, 60]}"
+              collect_peers.call(where, key)
+              snapshot_bases[key.partition('(').first] ||= where if key.start_with?('vite@')
+              each_dependency(snapshot, where, snapshot_groups, snapshot_meta, &collect)
+            end
+
+            abort 'Vite in lockfile: importer . missing direct vite entry' unless root_version
+            snapshot_refs.each do |key, where|
+              abort "Vite in lockfile: #{where} missing snapshot #{key[0, 80]}" unless snapshots.key?(key)
+            end
+            snapshot_bases.merge(peers).each do |key, where|
+              abort "Vite in lockfile: #{where} missing package #{key[0, 80]}" unless packages.key?(key)
+            end
+            (entries - snapshot_bases.keys).each do |key|
+              abort "Vite in lockfile: package #{key[0, 80]} missing snapshot"
+            end
+
+            source = 'install'
+            manifest = JSON.parse(File.read('node_modules/vite/package.json'))
+            abort 'Vite in install: expected package name vite' unless manifest['name'] == 'vite'
+            installed = manifest.fetch('version')
+            check(source, installed)
+            entries.each do |key|
+              next if key == "vite@#{installed}"
+              abort "Vite in install: #{installed} differs from lockfile package #{key[0, 80]}"
+            end
+          rescue StandardError
+            abort "Vite in #{source}: missing or invalid data"
+          end
+          RUBY
+      - run: pnpm build
