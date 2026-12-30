@@ -152,7 +152,7 @@ jobs:
                 abort "Vite in lockfile: conflicting name for #{key}"
               end
               integrity = resolution['integrity']
-              unless resolution.keys == ['integrity'] && integrity.is_a?(String) && integrity.match?(/\Asha512-\S+\z/)
+              unless resolution.keys == ['integrity'] && integrity.is_a?(String) && integrity.match?(/\Asha512-[A-Za-z0-9+\/]{85}[AQgw]==\z/)
                 abort "Vite in lockfile: invalid resolution for #{key[0, 80]}"
               end
               next unless vite
