@@ -187,7 +187,7 @@ jobs:
             end
 
             name_part = /[\w~-][\w.~-]*/
-            package_name = %r{(?![-_])(?:@#{name_part}/)?#{name_part}}
+            package_name = %r{(?!_)(?:@#{name_part}/)?#{name_part}}
             part = /#{number}|[xX*](?!\.\d)/
             version_part = /#{part}(?:\.#{part}(?:\.#{part}#{suffix})?)?/
             comparator = /(?:(?:[~^=]|[<>]=?)[ ]*)?#{version_part}/
